@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "global": {
+    "targetDosMin": 30,
+    "targetDosMax": 45,
+    "overstockDos": 60,
+    "criticalDos": 15,
+    "weights": {
+      "d7": 0.4,
+      "d14": 0.35,
+      "d30": 0.25
+    },
+    "deseasonalizeBaseline": true,
+    "shipmentCadenceDays": 14,
+    "purchaseCoverDays": 45,
+    "defaultFactoryLeadDays": 30,
+    "defaultMoq": 300,
+    "defaultChannelId": "ocean_standard_5wh",
+    "usdCnyRate": 7.25,
+    "includeOverseaInShippable": true,
+    "includeAwdInShippable": true,
+    "simulationHorizonDays": 180
+  },
+  "channels": [
+    {
+      "id": "ocean_standard_5wh",
+      "name": "海运普船·亚马逊5仓分仓（默认）",
+      "description": "标准海卡/海派5仓分仓，美西至美东错峰到仓上架",
+      "warehouses": [
+        { "code": "WEST", "name": "美西仓 (ONT8/LAX9)", "ratio": 0.22, "transitDays": 28 },
+        { "code": "SOUTHWEST", "name": "美西南仓 (FTW1/DFW)", "ratio": 0.18, "transitDays": 35 },
+        { "code": "MIDWEST", "name": "美中仓 (MDW2/IND9)", "ratio": 0.20, "transitDays": 40 },
+        { "code": "SOUTH", "name": "美南仓 (ATL2/CLT2)", "ratio": 0.20, "transitDays": 45 },
+        { "code": "EAST", "name": "美东仓 (ABE8/TEB9)", "ratio": 0.20, "transitDays": 52 }
+      ]
+    },
+    {
+      "id": "ocean_fast_5wh",
+      "name": "美森快船·5仓分仓（补急）",
+      "description": "美森正班/限时达快船，适合爆款防断货提速",
+      "warehouses": [
+        { "code": "WEST", "name": "美西仓 (美森快提)", "ratio": 0.25, "transitDays": 19 },
+        { "code": "SOUTHWEST", "name": "美西南仓", "ratio": 0.18, "transitDays": 24 },
+        { "code": "MIDWEST", "name": "美中仓", "ratio": 0.19, "transitDays": 28 },
+        { "code": "SOUTH", "name": "美南仓", "ratio": 0.19, "transitDays": 31 },
+        { "code": "EAST", "name": "美东仓", "ratio": 0.19, "transitDays": 35 }
+      ]
+    },
+    {
+      "id": "air_express",
+      "name": "空派直发（紧急救火）",
+      "description": "断货应急小批空派，约10-14天快速上架",
+      "warehouses": [
+        { "code": "WEST", "name": "美西主仓", "ratio": 0.35, "transitDays": 10 },
+        { "code": "MIDWEST", "name": "美中主仓", "ratio": 0.35, "transitDays": 12 },
+        { "code": "EAST", "name": "美东主仓", "ratio": 0.30, "transitDays": 14 }
+      ]
+    }
+  ],
+  "seasonality": {
+    "1": 0.85,
+    "2": 0.80,
+    "3": 0.92,
+    "4": 0.95,
+    "5": 1.00,
+    "6": 1.02,
+    "7": 1.15,
+    "8": 1.00,
+    "9": 0.98,
+    "10": 1.08,
+    "11": 1.32,
+    "12": 1.28
+  },
+  "events": [
+    {
+      "id": "evt_spring_sample",
+      "name": "春季大促 (Big Spring Sale 示例)",
+      "type": "大促",
+      "startDate": "2027-03-20",
+      "endDate": "2027-03-26",
+      "scopeType": "all",
+      "scopeValues": [],
+      "mode": "multiplier",
+      "multiplier": 1.4,
+      "extraDailyUnits": 0,
+      "enabled": false,
+      "note": "勾选启用即可在推演曲线和发货计划中计入大促增量"
+    }
+  ],
+  "mskuOverrides": {},
+  "skuOverrides": {},
+  "shipmentDrafts": {},
+  "purchaseDrafts": {}
+}

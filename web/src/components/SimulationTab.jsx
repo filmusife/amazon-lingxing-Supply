@@ -1,0 +1,1086 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Ship,
+  AlertTriangle,
+  CheckCircle2,
+  Calendar,
+  Sparkles,
+  RotateCcw,
+  PackageCheck,
+  ArrowRightLeft,
+  Factory,
+  Clock,
+} from 'lucide-react';
+import { simulateListingReplacement } from '../engine/inventoryEngine';
+
+export default function SimulationTab({
+  engineResult,
+  config,
+  selectedMsku,
+  onSelectMsku,
+  onUpdateMskuOverride,
+}) {
+  const [metricMode, setMetricMode] = useState('dos'); // 'dos' | 'units'
+  const [replacementMode, setReplacementMode] = useState(false);
+  const [hoverIdx, setHoverIdx] = useState(null);
+
+  // Listing replacement handover parameters (local What-If controls)
+  const [repOverlapDays, setRepOverlapDays] = useState(5);
+  const [repAlignMode, setRepAlignMode] = useState('first'); // 'first' | 'weighted' | 'full'
+  const [repVelocityPct, setRepVelocityPct] = useState(100);
+  const [repChannelId, setRepChannelId] = useState('');
+  const [repFactoryLead, setRepFactoryLead] = useState('');
+
+  const mskuList = engineResult.mskuResults;
+  const activeResult =
+    engineResult.mskuResultMap[selectedMsku] || mskuList[0];
+
+  if (!activeResult) {
+    return <div className="p-8 text-center text-slate-400">暂无 MSKU 数据</div>;
+  }
+
+  const g = config.global;
+  const ov = config.mskuOverrides?.[activeResult.msku] || {};
+  const skuOv = config.skuOverrides?.[activeResult.raw.local_sku] || {};
+  const defaultFactoryLead = Number(skuOv.factoryLeadDays || g.defaultFactoryLeadDays || 30);
+
+  const repResult = useMemo(() => {
+    if (!replacementMode) return null;
+    return simulateListingReplacement(activeResult, config, {
+      overlapBufferDays: repOverlapDays,
+      alignMode: repAlignMode,
+      newVelocityRatio: repVelocityPct / 100,
+      channelId: repChannelId || activeResult.channelId,
+      factoryLeadDays: repFactoryLead === '' ? defaultFactoryLead : Number(repFactoryLead),
+    });
+  }, [
+    replacementMode,
+    activeResult,
+    config,
+    repOverlapDays,
+    repAlignMode,
+    repVelocityPct,
+    repChannelId,
+    repFactoryLead,
+    defaultFactoryLead,
+  ]);
+
+  const series = replacementMode && repResult ? repResult.series : activeResult.dailySeries;
+
+  // SVG Chart dimensions
+  const W = 920;
+  const H = 340;
+  const padL = 52;
+  const padR = 24;
+  const padT = 22;
+  const padB = 34;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const { maxY, maxArrival } = useMemo(() => {
+    let mY = metricMode === 'dos' ? 90 : 500;
+    let mA = 100;
+    for (const pt of series) {
+      if (replacementMode && repResult) {
+        const v1 = metricMode === 'dos' ? pt.combinedDos : pt.combinedShelf;
+        const v2 = metricMode === 'dos' ? pt.oldDos : pt.oldShelf;
+        const v3 = metricMode === 'dos' ? pt.newDos : pt.newShelf;
+        if (v1 > mY) mY = v1;
+        if (v2 > mY) mY = v2;
+        if (v3 > mY) mY = v3;
+        const arr = pt.oldInboundQty + pt.newInboundQty;
+        if (arr > mA) mA = arr;
+      } else {
+        const v1 = metricMode === 'dos' ? pt.dosWithPlan : pt.shelfWithPlan;
+        const v2 = metricMode === 'dos' ? pt.dosNoAction : pt.shelfNoAction;
+        if (v1 > mY) mY = v1;
+        if (v2 > mY) mY = v2;
+        const arr = pt.existingInboundQty + pt.plannedInboundQty;
+        if (arr > mA) mA = arr;
+      }
+    }
+    if (metricMode === 'dos') {
+      mY = Math.min(180, Math.ceil(mY / 15) * 15);
+    } else {
+      mY = Math.ceil((mY * 1.1) / 100) * 100;
+    }
+    return { maxY: Math.max(10, mY), maxArrival: Math.max(1, mA) };
+  }, [series, metricMode, replacementMode, repResult]);
+
+  const xOf = (idx) => padL + (idx / Math.max(1, series.length - 1)) * plotW;
+  const yOf = (val) => {
+    const clamped = Math.max(0, Math.min(maxY, val));
+    return padT + plotH - (clamped / maxY) * plotH;
+  };
+
+  // Normal mode paths
+  const pathWithPlan = useMemo(() => {
+    if (replacementMode) return '';
+    return series
+      .map((pt, i) => {
+        const val = metricMode === 'dos' ? pt.dosWithPlan : pt.shelfWithPlan;
+        return `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(val).toFixed(1)}`;
+      })
+      .join(' ');
+  }, [series, metricMode, maxY, replacementMode]);
+
+  const pathNoAction = useMemo(() => {
+    if (replacementMode) return '';
+    return series
+      .map((pt, i) => {
+        const val = metricMode === 'dos' ? pt.dosNoAction : pt.shelfNoAction;
+        return `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(val).toFixed(1)}`;
+      })
+      .join(' ');
+  }, [series, metricMode, maxY, replacementMode]);
+
+  // Replacement mode paths: Old listing (depleting), New listing (ramping/taking over), Combined total
+  const repPaths = useMemo(() => {
+    if (!replacementMode || !repResult) return { oldP: '', newP: '', combP: '' };
+    const oldP = series
+      .map((pt, i) => {
+        const val = metricMode === 'dos' ? pt.oldDos : pt.oldShelf;
+        return `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(val).toFixed(1)}`;
+      })
+      .join(' ');
+    const newP = series
+      .map((pt, i) => {
+        const val = metricMode === 'dos' ? pt.newDos : pt.newShelf;
+        return `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(val).toFixed(1)}`;
+      })
+      .join(' ');
+    const combP = series
+      .map((pt, i) => {
+        const val = metricMode === 'dos' ? pt.combinedDos : pt.combinedShelf;
+        return `${i === 0 ? 'M' : 'L'}${xOf(i).toFixed(1)},${yOf(val).toFixed(1)}`;
+      })
+      .join(' ');
+    return { oldP, newP, combP };
+  }, [series, metricMode, maxY, replacementMode, repResult]);
+
+  // Month tick marks (skip ticks too close to the previous one, e.g. 11-30 vs 12-01)
+  const monthTicks = useMemo(() => {
+    const ticks = [];
+    let prevM = -1;
+    let lastTickIdx = -99;
+    series.forEach((pt, idx) => {
+      if (pt.month !== prevM) {
+        if (idx - lastTickIdx >= 14) {
+          ticks.push({ idx, label: `${pt.date.slice(0, 7)}` });
+          lastTickIdx = idx;
+        }
+        prevM = pt.month;
+      }
+    });
+    return ticks;
+  }, [series]);
+
+  const hovered = hoverIdx !== null ? series[hoverIdx] : null;
+
+  return (
+    <div className="space-y-5">
+      {/* Top MSKU Picker + Quick Parameter Bar */}
+      <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-3">
+          {activeResult.raw.image_url && (
+            <img
+              src={activeResult.raw.image_url}
+              alt=""
+              className="w-11 h-11 rounded-lg object-cover border border-slate-200"
+            />
+          )}
+          <div>
+            <div className="flex items-center gap-2">
+              <select
+                value={activeResult.msku}
+                onChange={(e) => onSelectMsku(e.target.value)}
+                className="text-sm font-bold text-slate-900 border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white max-w-[340px]"
+              >
+                {mskuList.map((m) => (
+                  <option key={m.msku} value={m.msku}>
+                    {m.msku} ({m.raw.store_name}) · 30d销{m.raw.sales.vol_30} · DOS {m.currentDos}天
+                  </option>
+                ))}
+              </select>
+              <span className="text-xs px-2 py-0.5 rounded bg-slate-100 text-slate-600">
+                本地SKU: {activeResult.raw.local_sku}
+              </span>
+            </div>
+            <div className="text-xs text-slate-500 mt-1">
+              {activeResult.raw.product_name} · ASIN: {activeResult.raw.asin} · 采购单价 ¥{activeResult.raw.unit_cost_cny} · 箱规 {activeResult.boxPcs}件/箱
+            </div>
+          </div>
+        </div>
+
+        {/* Inline What-If Controls */}
+        <div className="flex flex-wrap items-center gap-2.5 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs">
+          <div className="flex items-center gap-1.5">
+            <span className="text-slate-500">预期日销:</span>
+            <input
+              type="number"
+              step="0.5"
+              min="0"
+              placeholder={String(activeResult.rawWeightedDaily)}
+              value={ov.manualDailySales ?? ''}
+              onChange={(e) =>
+                onUpdateMskuOverride(activeResult.msku, {
+                  manualDailySales: e.target.value === '' ? undefined : Number(e.target.value),
+                })
+              }
+              className="w-16 px-1.5 py-1 border border-slate-300 rounded bg-white font-semibold text-indigo-700"
+            />
+            {activeResult.hasManualDaily && (
+              <button
+                onClick={() => onUpdateMskuOverride(activeResult.msku, { manualDailySales: undefined })}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                title="恢复自动加权日销"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+          <div className="h-4 w-px bg-slate-300" />
+          <div className="flex items-center gap-1.5">
+            <span className="text-slate-500">5仓渠道:</span>
+            <select
+              value={ov.channelId || ''}
+              onChange={(e) =>
+                onUpdateMskuOverride(activeResult.msku, { channelId: e.target.value || undefined })
+              }
+              className="border border-slate-300 rounded px-2 py-1 bg-white"
+            >
+              <option value="">全局默认 ({config.channels.find((c) => c.id === g.defaultChannelId)?.name})</option>
+              {config.channels.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      </div>
+
+      {/* KPI Strip for Selected MSKU */}
+      <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
+        <div className="bg-white rounded-xl border border-slate-200 p-3">
+          <div className="text-[11px] text-slate-500">当前架上库存</div>
+          <div className="text-lg font-bold text-slate-900 mt-0.5">
+            {activeResult.raw.inventory.on_shelf.toLocaleString()}
+          </div>
+          <div className="text-[11px] text-slate-400">
+            可售 {activeResult.raw.inventory.fba_fulfillable} + FC {activeResult.raw.inventory.on_shelf - activeResult.raw.inventory.fba_fulfillable}
+          </div>
+        </div>
+
+        <div className="bg-white rounded-xl border border-slate-200 p-3">
+          <div className="text-[11px] text-slate-500">当前架上 DOS</div>
+          <div className="text-lg font-bold text-indigo-700 mt-0.5">{activeResult.currentDos} 天</div>
+          <div className="text-[11px] text-slate-400">含在途 {activeResult.totalFbaAndInboundDos} 天</div>
+        </div>
+
+        <div className="bg-white rounded-xl border border-slate-200 p-3">
+          <div className="text-[11px] text-slate-500">现有 FBA 在途</div>
+          <div className="text-lg font-bold text-sky-700 mt-0.5">
+            {activeResult.raw.inventory.fba_inbound_total.toLocaleString()}
+          </div>
+          <div className="text-[11px] text-slate-400">
+            {activeResult.raw.in_transit_shipments.length} 票货件错峰到仓
+          </div>
+        </div>
+
+        <div className="bg-white rounded-xl border border-slate-200 p-3">
+          <div className="text-[11px] text-slate-500">未来30天预测日销</div>
+          <div className="text-lg font-bold text-slate-900 mt-0.5">{activeResult.next30Avg} /天</div>
+          <div className="text-[11px] text-slate-400">30d总量 {activeResult.demand30dForecast.toLocaleString()}</div>
+        </div>
+
+        <div className="bg-white rounded-xl border border-slate-200 p-3">
+          <div className="text-[11px] text-slate-500">不发预计断货日</div>
+          <div className={`text-lg font-bold mt-0.5 ${activeResult.firstStockoutDate ? 'text-red-600' : 'text-emerald-600'}`}>
+            {activeResult.firstStockoutDate || '180天不断货'}
+          </div>
+          <div className="text-[11px] text-slate-400">
+            跌破{g.targetDosMin}天日: {activeResult.firstBelow30Date || '无'}
+          </div>
+        </div>
+
+        <div className="bg-white rounded-xl border border-emerald-200 p-3">
+          <div className="text-[11px] text-emerald-700">按计划后良性率</div>
+          <div className="text-lg font-bold text-emerald-700 mt-0.5">{activeResult.dosInBandRate}%</div>
+          <div className="text-[11px] text-slate-500">
+            180天内排期 {activeResult.plannedShipments.length} 批海运
+          </div>
+        </div>
+      </div>
+
+      {/* Main 180-Day Interactive Projection Chart */}
+      <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-2">
+              {replacementMode
+                ? '换新链接无缝衔接 · 180 天老退新进推演曲线'
+                : '180 天逐日库存与 5 仓错峰到仓推演曲线'}
+              {replacementMode && (
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-violet-100 text-violet-700 font-semibold">
+                  老链接停发清库 → 新链接自动接棒
+                </span>
+              )}
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {replacementMode
+                ? `老链接不再补货，售罄前由新链接按 5 仓错峰提前接棒并稳定在 ${g.targetDosMin}–${g.targetDosMax} 天绿色安全带`
+                : `绿色安全带为目标架上 ${g.targetDosMin}–${g.targetDosMax} 天；蓝色柱为已有在途货件到仓，靛蓝柱为建议新发货的 5 仓错峰到仓；粉色底色为大促/秒杀活动区间`}
+            </p>
+          </div>
+
+          {/* Right Controls: [换新链接推演] placed directly to the LEFT of [架上可售天数 (DOS) | 架上库存件数 (Units)] */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setReplacementMode((v) => !v)}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer ${
+                replacementMode
+                  ? 'bg-violet-600 text-white border-violet-600 shadow-xs'
+                  : 'bg-violet-50 text-violet-700 border-violet-200 hover:bg-violet-100'
+              }`}
+              title="老链接不再补货，测算老链接清完日与新链接首批发货/下单无缝衔接时间表"
+            >
+              <ArrowRightLeft className="w-3.5 h-3.5" />
+              换新链接推演
+            </button>
+
+            <div className="inline-flex rounded-lg border border-slate-200 p-0.5 bg-slate-50 text-xs">
+              <button
+                onClick={() => setMetricMode('dos')}
+                className={`px-3 py-1 rounded-md font-medium cursor-pointer ${
+                  metricMode === 'dos' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                架上可售天数 (DOS)
+              </button>
+              <button
+                onClick={() => setMetricMode('units')}
+                className={`px-3 py-1 rounded-md font-medium cursor-pointer ${
+                  metricMode === 'units' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                架上库存件数 (Units)
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Listing Replacement Handover Control & Summary Panel */}
+        {replacementMode && repResult && (
+          <div className="mb-4 space-y-3">
+            {/* Parameter Controls */}
+            <div className="rounded-xl bg-violet-50/70 border border-violet-200 p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="flex items-center gap-1.5">
+                  <span className="text-violet-900 font-medium">新链接提前上架缓冲:</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="30"
+                    value={repOverlapDays}
+                    onChange={(e) => setRepOverlapDays(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-12 px-1.5 py-1 border border-violet-300 rounded bg-white text-center font-semibold text-violet-800"
+                  />
+                  <span className="text-slate-500">天</span>
+                </label>
+
+                <label className="flex items-center gap-1.5">
+                  <span className="text-violet-900 font-medium">衔接基准:</span>
+                  <select
+                    value={repAlignMode}
+                    onChange={(e) => setRepAlignMode(e.target.value)}
+                    className="px-2 py-1 border border-violet-300 rounded bg-white text-slate-800"
+                  >
+                    <option value="first">首仓(美西 {repResult.minTransit}天)先到接棒</option>
+                    <option value="weighted">加权均时({repResult.weightedTransit}天)接棒</option>
+                    <option value="full">全5仓({repResult.maxTransit}天)到齐接棒</option>
+                  </select>
+                </label>
+
+                <label className="flex items-center gap-1.5">
+                  <span className="text-violet-900 font-medium">新链接头程:</span>
+                  <select
+                    value={repChannelId}
+                    onChange={(e) => setRepChannelId(e.target.value)}
+                    className="px-2 py-1 border border-violet-300 rounded bg-white text-slate-800"
+                  >
+                    <option value="">同老链接 ({activeResult.channel.name})</option>
+                    {config.channels.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="flex items-center gap-1.5">
+                  <span className="text-violet-900 font-medium">新链接日销系数:</span>
+                  <input
+                    type="number"
+                    min="20"
+                    max="300"
+                    step="10"
+                    value={repVelocityPct}
+                    onChange={(e) => setRepVelocityPct(Math.max(20, Number(e.target.value) || 100))}
+                    className="w-14 px-1.5 py-1 border border-violet-300 rounded bg-white text-center font-semibold text-violet-800"
+                  />
+                  <span className="text-slate-500">%</span>
+                </label>
+
+                <label className="flex items-center gap-1.5">
+                  <span className="text-violet-900 font-medium">工厂交期:</span>
+                  <input
+                    type="number"
+                    min="1"
+                    max="120"
+                    placeholder={String(defaultFactoryLead)}
+                    value={repFactoryLead}
+                    onChange={(e) => setRepFactoryLead(e.target.value)}
+                    className="w-12 px-1.5 py-1 border border-violet-300 rounded bg-white text-center font-semibold"
+                  />
+                  <span className="text-slate-500">天</span>
+                </label>
+              </div>
+            </div>
+
+            {/* Handover Verdict Banner */}
+            <div
+              className={`rounded-lg border px-3.5 py-2.5 text-xs flex items-center gap-2 font-medium ${
+                repResult.statusLevel === 'gap'
+                  ? 'bg-red-50 border-red-200 text-red-700'
+                  : repResult.statusLevel === 'urgent'
+                  ? 'bg-amber-50 border-amber-200 text-amber-800'
+                  : repResult.statusLevel === 'no_sellout'
+                  ? 'bg-slate-50 border-slate-200 text-slate-600'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              }`}
+            >
+              {repResult.statusLevel === 'gap' || repResult.statusLevel === 'urgent' ? (
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+              )}
+              <span>{repResult.statusSummary}</span>
+            </div>
+
+            {/* 4 Key Handover Milestone Cards */}
+            {repResult.oldSelloutDate && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                <div className="rounded-xl border border-rose-200 bg-rose-50/40 p-3">
+                  <div className="text-[11px] text-rose-700 font-semibold flex items-center gap-1">
+                    <Clock className="w-3.5 h-3.5" /> ① 老链接预计清完日
+                  </div>
+                  <div className="text-base font-bold text-rose-700 mt-1">
+                    {repResult.oldSelloutDate}
+                    <span className="text-xs font-medium ml-1.5">({repResult.oldSelloutDay}天后)</span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    老链接停止补货 · 待清总数 {(activeResult.raw.inventory.on_shelf + activeResult.raw.inventory.fba_inbound_total).toLocaleString()} 件
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-amber-200 bg-amber-50/40 p-3">
+                  <div className="text-[11px] text-amber-800 font-semibold flex items-center gap-1">
+                    <Factory className="w-3.5 h-3.5" /> ② 新链接最晚工厂下单日
+                  </div>
+                  <div className="text-base font-bold text-amber-800 mt-1">
+                    {repResult.idealOrderDate}
+                    {repResult.orderOverdueDays > 0 && (
+                      <span className="text-[11px] ml-1.5 px-1.5 py-0.5 rounded bg-red-100 text-red-700">
+                        已超{repResult.orderOverdueDays}天
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-slate-600 mt-0.5">
+                    {repResult.canUseLocalRelabel
+                      ? `国内仓现货 ${repResult.localReady.toLocaleString()} 件足够直接换新 FNSKU 标发运`
+                      : repResult.canUseLocalPlusPo
+                      ? `国内现货 ${repResult.localReady} + 在制PO ${repResult.poInTransit} 够换标发运`
+                      : `现货+在制不足，需新下单 ${repResult.needNewPoQty.toLocaleString()} 件`}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-violet-200 bg-violet-50/50 p-3">
+                  <div className="text-[11px] text-violet-800 font-semibold flex items-center gap-1">
+                    <Ship className="w-3.5 h-3.5" /> ③ 新链接首批建议发货日 & 数量
+                  </div>
+                  <div className="text-base font-bold text-violet-800 mt-1">
+                    {repResult.actualShipDate}
+                    {repResult.firstBatch && (
+                      <span className="text-sm ml-2 text-indigo-700">
+                        {repResult.firstBatch.qty.toLocaleString()} 件 ({repResult.firstBatch.boxes}箱)
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    {repResult.shipOverdueDays > 0
+                      ? `理想发运日 ${repResult.idealShipDate}（建议立即发运）`
+                      : `距发运还剩 ${repResult.actualShipDay} 天 · ${repResult.channel.name}`}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3">
+                  <div className="text-[11px] text-emerald-800 font-semibold flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5" /> ④ 新链接首仓上架 & 衔接状态
+                  </div>
+                  <div className="text-base font-bold text-emerald-800 mt-1">
+                    {repResult.actualFirstArriveDate || '-'}
+                    <span
+                      className={`text-[11px] ml-1.5 px-1.5 py-0.5 rounded font-semibold ${
+                        repResult.gapDays > 0
+                          ? 'bg-red-100 text-red-700'
+                          : 'bg-emerald-100 text-emerald-700'
+                      }`}
+                    >
+                      {repResult.gapDays > 0
+                        ? `预计断档 ${repResult.gapDays} 天`
+                        : `提前 ${Math.max(0, (repResult.oldSelloutDay ?? 0) - (repResult.actualFirstArriveDay ?? 0))} 天接棒`}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    首批5仓到齐后水位 {repResult.firstBatch?.postDosAfter ?? '-'} 天（峰值 {repResult.firstBatch?.peakDosAfter ?? '-'} 天）
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="relative w-full overflow-x-auto">
+          <svg
+            viewBox={`0 0 ${W} ${H}`}
+            className="w-full min-w-[720px] h-auto select-none"
+            onMouseLeave={() => setHoverIdx(null)}
+          >
+            {/* Event / Promotion Shaded Zones */}
+            {series.map((pt, i) =>
+              pt.events.length > 0 ? (
+                <rect
+                  key={`ev-${i}`}
+                  x={xOf(i) - plotW / series.length / 2}
+                  y={padT}
+                  width={Math.max(2, plotW / series.length + 0.5)}
+                  height={plotH}
+                  fill="#fdf2f8"
+                />
+              ) : null
+            )}
+
+            {/* Target Green Band (DOS mode) */}
+            {metricMode === 'dos' && (
+              <>
+                <rect
+                  x={padL}
+                  y={yOf(g.targetDosMax)}
+                  width={plotW}
+                  height={Math.max(0, yOf(g.targetDosMin) - yOf(g.targetDosMax))}
+                  fill="#10b981"
+                  fillOpacity="0.14"
+                />
+                <line
+                  x1={padL}
+                  x2={W - padR}
+                  y1={yOf(g.targetDosMax)}
+                  y2={yOf(g.targetDosMax)}
+                  stroke="#10b981"
+                  strokeDasharray="4 4"
+                  strokeWidth="1"
+                />
+                <line
+                  x1={padL}
+                  x2={W - padR}
+                  y1={yOf(g.targetDosMin)}
+                  y2={yOf(g.targetDosMin)}
+                  stroke="#059669"
+                  strokeDasharray="4 4"
+                  strokeWidth="1"
+                />
+                <rect x={W - padR - 54} y={yOf(g.targetDosMax) - 14} width="52" height="13" rx="3" fill="#ffffff" fillOpacity="0.88" />
+                <text x={W - padR - 4} y={yOf(g.targetDosMax) - 4} textAnchor="end" fontSize="10" fontWeight="600" fill="#059669">
+                  上限 {g.targetDosMax}天
+                </text>
+                <rect x={W - padR - 54} y={yOf(g.targetDosMin) + 2} width="52" height="13" rx="3" fill="#ffffff" fillOpacity="0.88" />
+                <text x={W - padR - 4} y={yOf(g.targetDosMin) + 12} textAnchor="end" fontSize="10" fontWeight="600" fill="#059669">
+                  下限 {g.targetDosMin}天
+                </text>
+              </>
+            )}
+
+            {/* Horizontal Grid Lines & Y Axis Labels */}
+            {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
+              const val = Math.round(maxY * frac);
+              const y = yOf(val);
+              return (
+                <g key={`gy-${frac}`}>
+                  <line x1={padL} x2={W - padR} y1={y} y2={y} stroke="#e2e8f0" strokeWidth="1" />
+                  <text x={padL - 8} y={y + 4} textAnchor="end" fontSize="10" fill="#64748b">
+                    {metricMode === 'dos' ? `${val}天` : val.toLocaleString()}
+                  </text>
+                </g>
+              );
+            })}
+
+            {/* Arrival Bars */}
+            {series.map((pt, i) => {
+              const exQty = replacementMode ? pt.oldInboundQty : pt.existingInboundQty;
+              const plQty = replacementMode ? pt.newInboundQty : pt.plannedInboundQty;
+              const exH = exQty > 0 ? Math.max(4, (exQty / maxArrival) * (plotH * 0.35)) : 0;
+              const plH = plQty > 0 ? Math.max(4, (plQty / maxArrival) * (plotH * 0.35)) : 0;
+              if (exH === 0 && plH === 0) return null;
+              const x = xOf(i);
+              return (
+                <g key={`bar-${i}`}>
+                  {exH > 0 && (
+                    <rect
+                      x={x - 2.5}
+                      y={padT + plotH - exH}
+                      width={5}
+                      height={exH}
+                      rx={1.5}
+                      fill="#0ea5e9"
+                      fillOpacity="0.75"
+                    />
+                  )}
+                  {plH > 0 && (
+                    <rect
+                      x={x - 2.5}
+                      y={padT + plotH - exH - plH}
+                      width={5}
+                      height={plH}
+                      rx={1.5}
+                      fill={replacementMode ? '#7c3aed' : '#6366f1'}
+                      fillOpacity="0.82"
+                    />
+                  )}
+                </g>
+              );
+            })}
+
+            {/* Old Listing Sellout Vertical Milestone Line in Replacement Mode */}
+            {replacementMode &&
+              repResult &&
+              repResult.oldSelloutDay !== null &&
+              repResult.oldSelloutDay < series.length && (
+                <g>
+                  <line
+                    x1={xOf(repResult.oldSelloutDay)}
+                    x2={xOf(repResult.oldSelloutDay)}
+                    y1={padT}
+                    y2={padT + plotH}
+                    stroke="#e11d48"
+                    strokeWidth="1.5"
+                    strokeDasharray="4 3"
+                  />
+                  <rect
+                    x={Math.min(W - padR - 102, Math.max(padL + 2, xOf(repResult.oldSelloutDay) - 48))}
+                    y={padT + 2}
+                    width="98"
+                    height="16"
+                    rx="4"
+                    fill="#ffe4e6"
+                    stroke="#fda4af"
+                    strokeWidth="0.8"
+                  />
+                  <text
+                    x={Math.min(W - padR - 53, Math.max(padL + 51, xOf(repResult.oldSelloutDay) + 1))}
+                    y={padT + 13}
+                    textAnchor="middle"
+                    fontSize="9.5"
+                    fontWeight="700"
+                    fill="#be123c"
+                  >
+                    老链接清完 {repResult.oldSelloutDate.slice(5)}
+                  </text>
+                </g>
+              )}
+
+            {/* Curves */}
+            {replacementMode && repResult ? (
+              <>
+                <path d={repPaths.oldP} fill="none" stroke="#f43f5e" strokeWidth="2" strokeDasharray="5 4" />
+                <path d={repPaths.newP} fill="none" stroke="#7c3aed" strokeWidth="2.2" />
+                <path d={repPaths.combP} fill="none" stroke="#0f766e" strokeWidth="2.6" />
+              </>
+            ) : (
+              <>
+                <path d={pathNoAction} fill="none" stroke="#f43f5e" strokeWidth="1.8" strokeDasharray="5 4" />
+                <path d={pathWithPlan} fill="none" stroke="#0f766e" strokeWidth="2.6" />
+              </>
+            )}
+
+            {/* X-Axis Month Labels */}
+            {monthTicks.map((t) => (
+              <g key={`mt-${t.idx}`}>
+                <line x1={xOf(t.idx)} x2={xOf(t.idx)} y1={padT + plotH} y2={padT + plotH + 5} stroke="#94a3b8" />
+                <text x={xOf(t.idx) + 2} y={H - 10} fontSize="10" fill="#64748b">
+                  {t.label}
+                </text>
+              </g>
+            ))}
+
+            {/* Interactive Hover Crosshair */}
+            {hoverIdx !== null && hovered && (
+              <g>
+                <line
+                  x1={xOf(hoverIdx)}
+                  x2={xOf(hoverIdx)}
+                  y1={padT}
+                  y2={padT + plotH}
+                  stroke="#475569"
+                  strokeWidth="1"
+                  strokeDasharray="3 3"
+                />
+                {replacementMode ? (
+                  <>
+                    <circle
+                      cx={xOf(hoverIdx)}
+                      cy={yOf(metricMode === 'dos' ? hovered.combinedDos : hovered.combinedShelf)}
+                      r="4.5"
+                      fill="#0f766e"
+                      stroke="#fff"
+                      strokeWidth="2"
+                    />
+                    <circle
+                      cx={xOf(hoverIdx)}
+                      cy={yOf(metricMode === 'dos' ? hovered.newDos : hovered.newShelf)}
+                      r="3.8"
+                      fill="#7c3aed"
+                      stroke="#fff"
+                      strokeWidth="1.5"
+                    />
+                    <circle
+                      cx={xOf(hoverIdx)}
+                      cy={yOf(metricMode === 'dos' ? hovered.oldDos : hovered.oldShelf)}
+                      r="3.2"
+                      fill="#f43f5e"
+                      stroke="#fff"
+                      strokeWidth="1.5"
+                    />
+                  </>
+                ) : (
+                  <>
+                    <circle
+                      cx={xOf(hoverIdx)}
+                      cy={yOf(metricMode === 'dos' ? hovered.dosWithPlan : hovered.shelfWithPlan)}
+                      r="4.5"
+                      fill="#0f766e"
+                      stroke="#fff"
+                      strokeWidth="2"
+                    />
+                    <circle
+                      cx={xOf(hoverIdx)}
+                      cy={yOf(metricMode === 'dos' ? hovered.dosNoAction : hovered.shelfNoAction)}
+                      r="3.5"
+                      fill="#f43f5e"
+                      stroke="#fff"
+                      strokeWidth="1.5"
+                    />
+                  </>
+                )}
+              </g>
+            )}
+
+            {/* Invisible Hover Capture Rects */}
+            {series.map((_, i) => (
+              <rect
+                key={`hit-${i}`}
+                x={xOf(i) - plotW / series.length / 2}
+                y={padT}
+                width={plotW / series.length + 1}
+                height={plotH}
+                fill="transparent"
+                onMouseEnter={() => setHoverIdx(i)}
+              />
+            ))}
+          </svg>
+
+          {/* Chart Legend */}
+          <div className="flex flex-wrap items-center justify-between gap-2 mt-2 text-xs text-slate-600">
+            {replacementMode ? (
+              <div className="flex flex-wrap items-center gap-4">
+                <span className="flex items-center gap-1.5">
+                  <span className="w-4 h-0.5 bg-teal-700 inline-block" /> 老+新合计架上曲线
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="w-4 h-0.5 bg-violet-600 inline-block" /> 新链接独立架上曲线
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="w-4 h-0.5 border-t-2 border-dashed border-rose-500 inline-block" /> 老链接停发清库曲线
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-violet-600 inline-block" /> 新链接5仓错峰到仓
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-sky-500 inline-block" /> 老链接已有在途
+                </span>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-4">
+                <span className="flex items-center gap-1.5">
+                  <span className="w-4 h-0.5 bg-teal-700 inline-block" /> 按建议发货后架上曲线
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="w-4 h-0.5 border-t-2 border-dashed border-rose-500 inline-block" /> 不发新货自然消耗曲线
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-sky-500 inline-block" /> 领星已有在途到仓
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-indigo-500 inline-block" /> 新计划5仓错峰到仓
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="w-3 h-2.5 bg-pink-100 border border-pink-200 inline-block" /> 秒杀/大促活动日
+                </span>
+              </div>
+            )}
+            <span className="text-[11px] text-slate-400">悬停曲线查看任意单日库存与到仓明细</span>
+          </div>
+
+          {/* Hover Detail Card */}
+          {hovered && (
+            <div className="mt-3 p-3 rounded-lg bg-slate-900 text-slate-100 text-xs flex flex-wrap items-center justify-between gap-4">
+              {replacementMode ? (
+                <>
+                  <div className="flex flex-wrap items-center gap-4">
+                    <span className="font-bold text-white text-sm">{hovered.date}</span>
+                    <span>
+                      老链接架上: <strong className="text-rose-300">{hovered.oldShelf.toLocaleString()}件 ({hovered.oldDos}天)</strong>
+                    </span>
+                    <span>
+                      新链接架上: <strong className="text-violet-300">{hovered.newShelf.toLocaleString()}件 ({hovered.newDos}天)</strong>
+                    </span>
+                    <span>
+                      老+新合计: <strong className="text-emerald-300">{hovered.combinedShelf.toLocaleString()}件 ({hovered.combinedDos}天)</strong>
+                    </span>
+                  </div>
+                  {hovered.newArrivalDetails?.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {hovered.newArrivalDetails.map((ad, idx) => (
+                        <span
+                          key={idx}
+                          className="px-2 py-0.5 rounded text-[11px] font-medium bg-violet-500/30 text-violet-200"
+                        >
+                          {ad.type === 'new_first' ? '新链接首批' : '新链接滚动'}[{ad.region}] +{ad.qty}件
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center gap-4">
+                    <span className="font-bold text-white text-sm">{hovered.date}</span>
+                    <span>
+                      预测日销: <strong className="text-amber-300">{hovered.demand}</strong> 件
+                      （季节×{hovered.seasonMult}{hovered.eventMult !== 1 ? ` · 活动×${hovered.eventMult}` : ''}）
+                    </span>
+                    <span>
+                      按计划架上: <strong className="text-emerald-300">{hovered.shelfWithPlan.toLocaleString()}件 ({hovered.dosWithPlan}天)</strong>
+                    </span>
+                    <span>
+                      不发新货: <strong className="text-rose-300">{hovered.shelfNoAction.toLocaleString()}件 ({hovered.dosNoAction}天)</strong>
+                    </span>
+                  </div>
+                  {hovered.arrivalDetails?.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {hovered.arrivalDetails.map((ad, idx) => (
+                        <span
+                          key={idx}
+                          className={`px-2 py-0.5 rounded text-[11px] font-medium ${
+                            ad.type === 'existing' ? 'bg-sky-500/20 text-sky-200' : 'bg-indigo-500/30 text-indigo-200'
+                          }`}
+                        >
+                          {ad.type === 'existing' ? `在途[${ad.region}]` : `计划[${ad.region}]`} +{ad.qty}件
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {hovered.events?.length > 0 && (
+                    <div className="flex items-center gap-1 text-pink-300">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      {hovered.events.map((e) => e.name).join(' / ')}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom Split: Existing In-Transit Shipments + Recommended Batches (switches to New Listing batches in Replacement Mode) */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        {/* Existing LingXing In-Transit Shipments */}
+        <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <PackageCheck className="w-4 h-4 text-sky-600" />
+              <h3 className="text-sm font-semibold text-slate-800">
+                {replacementMode
+                  ? `老链接已有在途货件（不再加发，售罄前将全部消化：${activeResult.raw.inventory.fba_inbound_total.toLocaleString()} 件）`
+                  : `领星已有在途货件明细（已精确对账至 ${activeResult.raw.inventory.fba_inbound_total.toLocaleString()} 件）`}
+              </h3>
+            </div>
+          </div>
+          <div className="overflow-x-auto max-h-72">
+            {activeResult.raw.in_transit_shipments.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-400">当前无 FBA 在途货件</div>
+            ) : (
+              <table className="w-full text-xs border-separate border-spacing-0">
+                <thead className="text-slate-600">
+                  <tr>
+                    <th className="text-left px-3 py-2 font-semibold sticky top-0 bg-slate-100 z-10 border-b border-slate-200">货件ID / 区域仓</th>
+                    <th className="text-left px-2 py-2 font-semibold sticky top-0 bg-slate-100 z-10 border-b border-slate-200">渠道/方式</th>
+                    <th className="text-left px-2 py-2 font-semibold sticky top-0 bg-slate-100 z-10 border-b border-slate-200">发货日 → 预计上架</th>
+                    <th className="text-right px-3 py-2 font-semibold sticky top-0 bg-slate-100 z-10 border-b border-slate-200">待上架量</th>
+                  </tr>
+                </thead>
+                <tbody className="[&_td]:border-b [&_td]:border-slate-100">
+                  {activeResult.raw.in_transit_shipments.map((s, idx) => (
+                    <tr key={idx} className="hover:bg-slate-50">
+                      <td className="px-3 py-2">
+                        <div className="font-medium text-slate-800">{s.shipment_id || s.shipment_sn}</div>
+                        <div className="text-[11px] text-slate-400">
+                          {s.region} ({s.fc_code}) · {s.status}
+                        </div>
+                      </td>
+                      <td className="px-2 py-2 text-slate-600">
+                        <div>{s.method}</div>
+                        <div className="text-[10px] text-slate-400 truncate max-w-[130px]">{s.channel}</div>
+                      </td>
+                      <td className="px-2 py-2">
+                        <div className="font-medium text-sky-700">{s.eta_date}</div>
+                        <div className="text-[10px] text-slate-400">
+                          发于 {s.ship_date || '-'} ({s.eta_source})
+                        </div>
+                      </td>
+                      <td className="px-3 py-2 text-right font-bold text-slate-900">
+                        {s.qty.toLocaleString()}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+
+        {/* Right Panel: Normal Mode Shipments OR Replacement Mode New-Listing Shipments */}
+        {replacementMode && repResult ? (
+          <div className="bg-white rounded-xl border border-violet-200 shadow-xs overflow-hidden">
+            <div className="px-4 py-3 border-b border-violet-100 bg-violet-50/40 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <ArrowRightLeft className="w-4 h-4 text-violet-600" />
+                <h3 className="text-sm font-semibold text-violet-950">
+                  新链接发货排期（首批换标衔接 + 后续滚动 5 仓拆解）
+                </h3>
+              </div>
+            </div>
+            <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
+              {repResult.newBatches.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500">
+                  老链接暂未在 180 天内售罄或无预测日销，暂无需安排新链接发货
+                </div>
+              ) : (
+                repResult.newBatches.map((sh, idx) => (
+                  <div
+                    key={idx}
+                    className={`p-3 space-y-2 ${sh.isFirst ? 'bg-violet-50/40' : 'hover:bg-slate-50'}`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${
+                            sh.isFirst
+                              ? 'bg-violet-600 text-white'
+                              : 'bg-slate-100 text-slate-600'
+                          }`}
+                        >
+                          {sh.label}
+                        </span>
+                        <span className="text-xs font-bold text-slate-900">发货日 {sh.shipDate}</span>
+                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">
+                          {sh.qty.toLocaleString()} 件 ({sh.boxes}箱)
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-slate-500">
+                        到仓峰值 {sh.peakDosAfter}天 / 尾仓后 {sh.postDosAfter}天
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-5 gap-1.5">
+                      {sh.warehouseSplits.map((w) => (
+                        <div
+                          key={w.code}
+                          className="rounded border border-violet-100 bg-white px-2 py-1 text-[10px]"
+                        >
+                          <div className="font-semibold text-slate-700 truncate">{w.name.split(' ')[0]}</div>
+                          <div className="text-violet-700 font-bold">{w.qty} 件</div>
+                          <div className="text-slate-400">{w.etaDate.slice(5)} ({w.transitDays}d)</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Ship className="w-4 h-4 text-indigo-600" />
+                <h3 className="text-sm font-semibold text-slate-800">
+                  本品未来 180 天建议海运发货排期（5仓错峰拆解）
+                </h3>
+              </div>
+            </div>
+            <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
+              {activeResult.plannedShipments.length === 0 ? (
+                <div className="p-6 text-center text-xs text-emerald-600 flex items-center justify-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4" />
+                  未来 180 天现有架上与在途库存充足，暂无需新增发货
+                </div>
+              ) : (
+                activeResult.plannedShipments.map((sh) => (
+                  <div key={sh.batchKey} className="p-3 space-y-2 hover:bg-slate-50">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <Calendar className="w-3.5 h-3.5 text-indigo-600" />
+                        <span className="text-xs font-bold text-slate-900">发货日 {sh.shipDate}</span>
+                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">
+                          {sh.qty.toLocaleString()} 件 ({sh.boxes}箱)
+                        </span>
+                        <span className="text-[11px] text-slate-500">
+                          到仓峰值 {sh.peakDosAfter}天 / 尾仓后 {sh.postDosAfter}天
+                        </span>
+                      </div>
+                    </div>
+                    <div className="text-[11px] text-slate-500">{sh.advisory}</div>
+                    <div className="grid grid-cols-5 gap-1.5">
+                      {sh.warehouseSplits.map((w) => (
+                        <div
+                          key={w.code}
+                          className="rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[10px]"
+                        >
+                          <div className="font-semibold text-slate-700 truncate">{w.name.split(' ')[0]}</div>
+                          <div className="text-indigo-700 font-bold">{w.qty} 件</div>
+                          <div className="text-slate-400">{w.etaDate.slice(5)} ({w.transitDays}d)</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

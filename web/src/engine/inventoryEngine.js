@@ -1,0 +1,1275 @@
+// Core Supply Chain Forecasting, 5-Warehouse Staggered Arrival Simulation & Replenishment Engine
+
+export function parseDateUTC(dateStr) {
+  const [y, m, d] = String(dateStr).slice(0, 10).split('-').map(Number);
+  return new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+}
+
+export function formatDateUTC(dateObj) {
+  const y = dateObj.getUTCFullYear();
+  const m = String(dateObj.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dateObj.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function addDays(dateStr, days) {
+  const dt = parseDateUTC(dateStr);
+  dt.setUTCDate(dt.getUTCDate() + days);
+  return formatDateUTC(dt);
+}
+
+export function diffDays(dateA, dateB) {
+  const a = parseDateUTC(dateA).getTime();
+  const b = parseDateUTC(dateB).getTime();
+  return Math.round((a - b) / 86400000);
+}
+
+export function roundUpToBox(qty, boxPcs) {
+  if (qty <= 0) return 0;
+  const b = Math.max(1, Number(boxPcs) || 1);
+  return Math.ceil(qty / b) * b;
+}
+
+/**
+ * Compute dynamic forward-cover DOS: how many days of future forecasted demand
+ * the given `stock` will cover starting at `startIdx`.
+ */
+export function calcForwardDos(stock, startIdx, dailyDemands, tailAvg) {
+  if (stock <= 0) return 0;
+  let rem = stock;
+  let days = 0;
+  const n = dailyDemands.length;
+
+  for (let i = startIdx; i < n; i++) {
+    const d = dailyDemands[i];
+    if (d <= 0.0001) {
+      days += 1;
+      if (days >= 365) return 365;
+      continue;
+    }
+    if (rem >= d) {
+      rem -= d;
+      days += 1;
+    } else {
+      days += rem / d;
+      rem = 0;
+      return Math.min(365, Math.round(days * 10) / 10);
+    }
+  }
+  if (rem > 0) {
+    const avg = Math.max(0.01, tailAvg);
+    days += rem / avg;
+  }
+  return Math.min(365, Math.round(days * 10) / 10);
+}
+
+/**
+ * Sum forecasted demand from `startIdx` for `numDays` (fractional supported).
+ */
+export function sumDemandOverDays(startIdx, numDays, dailyDemands, tailAvg) {
+  if (numDays <= 0) return 0;
+  let total = 0;
+  const full = Math.floor(numDays);
+  const frac = numDays - full;
+  const n = dailyDemands.length;
+
+  for (let k = 0; k < full; k++) {
+    const idx = startIdx + k;
+    total += idx < n ? dailyDemands[idx] : tailAvg;
+  }
+  if (frac > 0) {
+    const idx = startIdx + full;
+    total += (idx < n ? dailyDemands[idx] : tailAvg) * frac;
+  }
+  return total;
+}
+
+/**
+ * Split a shipment quantity across the 5 warehouses according to channel ratios.
+ * Ensures exact integer sum == totalQty.
+ */
+export function splitAcrossWarehouses(totalQty, shipDate, channel) {
+  const whs = (channel?.warehouses || []).slice().sort((a, b) => a.transitDays - b.transitDays);
+  if (whs.length === 0 || totalQty <= 0) return [];
+
+  const ratioSum = whs.reduce((s, w) => s + (Number(w.ratio) || 0), 0) || 1;
+  const splits = whs.map((w) => {
+    const normRatio = (Number(w.ratio) || 0) / ratioSum;
+    return {
+      code: w.code,
+      name: w.name,
+      ratio: normRatio,
+      transitDays: Math.max(1, Math.round(Number(w.transitDays) || 35)),
+      qty: Math.round(totalQty * normRatio),
+      etaDate: addDays(shipDate, Math.max(1, Math.round(Number(w.transitDays) || 35))),
+    };
+  });
+
+  // Fix rounding residual on the largest warehouse
+  const sumQty = splits.reduce((s, x) => s + x.qty, 0);
+  const diff = totalQty - sumQty;
+  if (diff !== 0 && splits.length > 0) {
+    let maxIdx = 0;
+    for (let i = 1; i < splits.length; i++) {
+      if (splits[i].qty > splits[maxIdx].qty) maxIdx = i;
+    }
+    splits[maxIdx].qty = Math.max(0, splits[maxIdx].qty + diff);
+  }
+  return splits;
+}
+
+/**
+ * Determine health status badge based on current on-shelf DOS and stockout risks.
+ */
+export function classifyHealth(currentDos, next30Avg, configGlobal, firstStockoutDays) {
+  if (next30Avg < 0.05) {
+    return currentDos > 0 ? { key: 'stagnant', label: '无销滞销', color: 'slate' } : { key: 'inactive', label: '无库存无销', color: 'slate' };
+  }
+  if (currentDos <= 0) {
+    return { key: 'stockout', label: '已断货', color: 'red' };
+  }
+  if (currentDos < configGlobal.criticalDos || (firstStockoutDays !== null && firstStockoutDays <= 25)) {
+    return { key: 'critical', label: '高危断货', color: 'red' };
+  }
+  if (currentDos < configGlobal.targetDosMin) {
+    return { key: 'low', label: '低于30天', color: 'amber' };
+  }
+  if (currentDos <= configGlobal.targetDosMax) {
+    return { key: 'healthy', label: '30-45天良性', color: 'emerald' };
+  }
+  if (currentDos <= configGlobal.overstockDos) {
+    return { key: 'high', label: '略偏高(45-60天)', color: 'sky' };
+  }
+  return { key: 'overstock', label: '积压(>60天)', color: 'purple' };
+}
+
+/**
+ * Evaluate a single MSKU across 180 days:
+ * - Three-layer daily demand forecast (baseline * seasonality * event multipliers + extra units)
+ * - Pass A: Do-nothing trajectory (existing on-shelf + reconciled in-transit FBA shipments)
+ * - Pass B: Recommended 5-warehouse staggered shipment schedule keeping on-shelf DOS in 30-45d band
+ */
+export function simulateMsku(mskuObj, config, baseDate) {
+  const g = config.global;
+  const horizon = Math.min(240, Math.max(90, Number(g.simulationHorizonDays) || 180));
+  const mOverride = config.mskuOverrides?.[mskuObj.msku] || {};
+  const sOverride = config.skuOverrides?.[mskuObj.local_sku] || {};
+
+  const boxPcs = Number(mOverride.boxPcs || sOverride.boxPcs || mskuObj.default_box_pcs || 12);
+  const channelId = mOverride.channelId || g.defaultChannelId;
+  const channel =
+    (config.channels || []).find((c) => c.id === channelId) ||
+    (config.channels || [])[0] || {
+      id: 'default',
+      name: '默认5仓海运',
+      warehouses: [
+        { code: 'W1', name: '美西仓', ratio: 0.2, transitDays: 28 },
+        { code: 'W2', name: '美西南仓', ratio: 0.2, transitDays: 35 },
+        { code: 'W3', name: '美中仓', ratio: 0.2, transitDays: 40 },
+        { code: 'W4', name: '美南仓', ratio: 0.2, transitDays: 45 },
+        { code: 'W5', name: '美东仓', ratio: 0.2, transitDays: 52 },
+      ],
+    };
+
+  const sortedWhs = [...channel.warehouses].sort((a, b) => a.transitDays - b.transitDays);
+  const minTransit = sortedWhs[0]?.transitDays || 28;
+  const maxTransit = sortedWhs[sortedWhs.length - 1]?.transitDays || 52;
+  const ratioSum = sortedWhs.reduce((s, w) => s + w.ratio, 0) || 1;
+  const weightedTransit = Math.round(
+    sortedWhs.reduce((s, w) => s + w.transitDays * (w.ratio / ratioSum), 0)
+  );
+
+  // Layer 1: Baseline daily sales
+  const w7 = Number(g.weights?.d7 ?? 0.4);
+  const w14 = Number(g.weights?.d14 ?? 0.35);
+  const w30 = Number(g.weights?.d30 ?? 0.25);
+  const wSum = w7 + w14 + w30 || 1;
+  const rawWeightedDaily =
+    (mskuObj.sales.avg_7 * w7 + mskuObj.sales.avg_14 * w14 + mskuObj.sales.avg_30 * w30) / wSum;
+
+  // Smart stockout correction suggestion (does not silently overwrite unless user clicks or overrides)
+  const stockoutSuggestedDaily = mskuObj.sales.stockout_flag
+    ? Math.round(
+        Math.max(
+          mskuObj.sales.avg_30,
+          mskuObj.sales.avg_60 || 0,
+          mskuObj.sales.lx_estimated_daily || 0,
+          rawWeightedDaily
+        ) * 100
+      ) / 100
+    : null;
+
+  const hasManualDaily =
+    mOverride.manualDailySales !== undefined &&
+    mOverride.manualDailySales !== '' &&
+    mOverride.manualDailySales !== null &&
+    !Number.isNaN(Number(mOverride.manualDailySales));
+
+  const currentMonth = String(parseDateUTC(baseDate).getUTCMonth() + 1);
+  const mskuSeasonality = { ...(config.seasonality || {}), ...(mOverride.seasonality || {}) };
+  const currentSeasonFactor = Number(mskuSeasonality[currentMonth]) || 1.0;
+
+  let neutralBaseline = 0;
+  if (hasManualDaily) {
+    // Manual daily sales is treated as neutral-month baseline if deseasonalize is off, or current velocity if on
+    const manualVal = Math.max(0, Number(mOverride.manualDailySales));
+    neutralBaseline = g.deseasonalizeBaseline ? manualVal / currentSeasonFactor : manualVal;
+  } else {
+    neutralBaseline = g.deseasonalizeBaseline ? rawWeightedDaily / currentSeasonFactor : rawWeightedDaily;
+  }
+
+  // Active events applicable to this MSKU
+  const activeEvents = (config.events || []).filter((evt) => {
+    if (!evt.enabled) return false;
+    if (evt.scopeType === 'all') return true;
+    if (evt.scopeType === 'stores') return (evt.scopeValues || []).includes(mskuObj.store_name);
+    if (evt.scopeType === 'mskus') return (evt.scopeValues || []).includes(mskuObj.msku);
+    return false;
+  });
+
+  // Layer 2 & 3: Build daily demand curve for horizon + 60 extra tail days for accurate forward DOS
+  const totalCalcDays = horizon + 65;
+  const dates = [];
+  const dailyDemand = [];
+  const dailyMeta = [];
+
+  for (let i = 0; i < totalCalcDays; i++) {
+    const dStr = addDays(baseDate, i);
+    const mKey = String(parseDateUTC(dStr).getUTCMonth() + 1);
+    const seasonMult = Number(mskuSeasonality[mKey]) || 1.0;
+    let eventMult = 1.0;
+    let extraUnits = 0;
+    const matchedEvents = [];
+
+    for (const evt of activeEvents) {
+      if (dStr >= evt.startDate && dStr <= evt.endDate) {
+        matchedEvents.push({ id: evt.id, name: evt.name, type: evt.type });
+        if (evt.mode === 'extra') {
+          extraUnits += Number(evt.extraDailyUnits) || 0;
+        } else {
+          eventMult *= Number(evt.multiplier) || 1.0;
+        }
+      }
+    }
+
+    const baseVal = neutralBaseline * seasonMult;
+    const demand = Math.max(0, baseVal * eventMult + extraUnits);
+    dates.push(dStr);
+    dailyDemand.push(demand);
+    dailyMeta.push({
+      date: dStr,
+      month: Number(mKey),
+      seasonMult,
+      eventMult,
+      extraUnits,
+      events: matchedEvents,
+      baselineDemand: baseVal,
+      demand,
+    });
+  }
+
+  const next30Avg =
+    dailyDemand.slice(0, 30).reduce((s, v) => s + v, 0) / 30;
+  const tailAvg =
+    dailyDemand.slice(horizon - 30, horizon).reduce((s, v) => s + v, 0) / 30 || next30Avg;
+
+  // Map existing in-transit FBA shipments onto day indices
+  const existingArrivalsByDay = new Array(totalCalcDays).fill(0);
+  const existingArrivalDetails = Array.from({ length: totalCalcDays }, () => []);
+  for (const sh of mskuObj.in_transit_shipments || []) {
+    if (!sh.qty || sh.qty <= 0) continue;
+    let idx = diffDays(sh.eta_date, baseDate);
+    if (idx < 0) idx = 1; // overdue shipment arrives soon
+    if (idx < totalCalcDays) {
+      existingArrivalsByDay[idx] += sh.qty;
+      existingArrivalDetails[idx].push({
+        type: 'existing',
+        shipmentId: sh.shipment_id || sh.shipment_sn,
+        region: sh.region,
+        fcCode: sh.fc_code,
+        qty: sh.qty,
+        etaDate: dates[idx],
+        status: sh.status,
+      });
+    }
+  }
+
+  // Pass A: Baseline "Do-Nothing" simulation (on-shelf + existing in-transit only)
+  const startShelf = mskuObj.inventory.on_shelf;
+  const shelfNoAction = new Array(horizon).fill(0);
+  const dosNoAction = new Array(horizon).fill(0);
+  let stockA = startShelf;
+  let firstStockoutDayNoAction = null;
+  let firstBelow30DayNoAction = null;
+
+  for (let i = 0; i < horizon; i++) {
+    stockA += existingArrivalsByDay[i];
+    const startOfDayStock = stockA;
+    const dDos = calcForwardDos(startOfDayStock, i, dailyDemand, tailAvg);
+    shelfNoAction[i] = Math.round(startOfDayStock);
+    dosNoAction[i] = dDos;
+
+    if (firstBelow30DayNoAction === null && next30Avg >= 0.05 && dDos < g.targetDosMin) {
+      firstBelow30DayNoAction = i;
+    }
+    stockA = Math.max(0, stockA - dailyDemand[i]);
+    if (firstStockoutDayNoAction === null && next30Avg >= 0.05 && stockA <= 0.001) {
+      firstStockoutDayNoAction = i;
+    }
+  }
+
+  // Pass B: Recommended 5-Warehouse Staggered Ocean Shipment Plan
+  // Closed-loop bisection controller: keeps steady-state DOS strictly inside [targetDosMin, targetDosMax]
+  const cadence = Math.max(7, Number(g.shipmentCadenceDays) || 14);
+  const targetMin = Math.max(1, Number(g.targetDosMin) || 30);
+  const targetMax = Math.max(targetMin + 2, Number(g.targetDosMax) || 45);
+  const bandWidth = targetMax - targetMin;
+  const targetCeil = targetMax - Math.min(1.0, bandWidth * 0.1);
+  const targetFloor = targetMin + Math.min(1.5, bandWidth * 0.15);
+  const targetMid = targetMin + bandWidth * 0.5;
+
+  const plannedArrivalsByDay = new Array(totalCalcDays).fill(0);
+  const plannedArrivalDetails = Array.from({ length: totalCalcDays }, () => []);
+  const plannedShipments = [];
+  const skipReplenish = Boolean(mOverride.pauseReplenish);
+
+  // Only plan shipments for active/selling products unless manually overridden
+  if (!skipReplenish && next30Avg >= 0.1) {
+    // Evaluate exact clamped forward simulation for a candidate shipment on `shipDay`
+    const evalCandidate = (shipDay, candSplits) => {
+      const tempAdd = new Array(totalCalcDays).fill(0);
+      for (const sp of candSplits) {
+        const arrIdx = shipDay + sp.transitDays;
+        if (arrIdx < totalCalcDays) tempAdd[arrIdx] += sp.qty;
+      }
+
+      const winStart = Math.min(horizon - 1, shipDay + minTransit);
+      const centerDay = Math.min(horizon - 1, shipDay + weightedTransit);
+      const landFullDay = Math.min(horizon - 1, shipDay + maxTransit);
+      const nextFirstLandDay = Math.min(horizon - 1, shipDay + cadence + minTransit);
+      const handoffDay = Math.min(horizon - 1, Math.max(landFullDay, shipDay + cadence + minTransit));
+      const simEnd = Math.min(horizon - 1, Math.max(landFullDay + 5, handoffDay + 3));
+
+      let st = startShelf;
+      let peakDos = 0;
+      let centerDos = 0;
+      let postLandDos = 0;
+      let handoffDos = 0;
+      let minDosInCycle = Infinity;
+      let firstBreachDay = null;
+
+      for (let i = 0; i <= simEnd; i++) {
+        st += existingArrivalsByDay[i] + plannedArrivalsByDay[i] + tempAdd[i];
+        if (i >= winStart) {
+          const cd = calcForwardDos(st, i, dailyDemand, tailAvg);
+          if (i <= Math.min(horizon - 1, landFullDay + 3) && cd > peakDos) {
+            peakDos = cd;
+          }
+          if (i === centerDay) centerDos = cd;
+          if (i === landFullDay) postLandDos = cd;
+          if (i === handoffDay) handoffDos = cd;
+          if (i <= nextFirstLandDay) {
+            if (cd < minDosInCycle) minDosInCycle = cd;
+          }
+          if (i <= handoffDay && firstBreachDay === null && cd < targetMin) {
+            firstBreachDay = i;
+          }
+        }
+        st = Math.max(0, st - dailyDemand[i]);
+      }
+
+      return {
+        peakDos,
+        centerDos,
+        postLandDos,
+        handoffDos,
+        minDosInCycle: minDosInCycle === Infinity ? postLandDos : minDosInCycle,
+        firstBreachDay,
+      };
+    };
+
+    // Walk candidate ship dates: day 0, cadence, 2*cadence, ...
+    const maxShipDay = Math.max(0, horizon - minTransit - 5);
+    for (let shipDay = 0; shipDay <= maxShipDay; shipDay += cadence) {
+      const shipDate = dates[shipDay];
+      const draftKey = `${mskuObj.msku}__${shipDate}`;
+      const userDraft = config.shipmentDrafts?.[draftKey];
+
+      // Check if we have a user manual draft override for this batch
+      if (userDraft && userDraft.qty !== undefined && userDraft.qty !== null && userDraft.qty !== '') {
+        const draftQty = Math.max(0, Math.round(Number(userDraft.qty)));
+        if (draftQty === 0) continue;
+        const draftChan =
+          (config.channels || []).find((c) => c.id === userDraft.channelId) || channel;
+        const splits = splitAcrossWarehouses(draftQty, shipDate, draftChan);
+        const simAfter = evalCandidate(shipDay, splits);
+        for (const sp of splits) {
+          const arrIdx = shipDay + sp.transitDays;
+          if (arrIdx < totalCalcDays) {
+            plannedArrivalsByDay[arrIdx] += sp.qty;
+            plannedArrivalDetails[arrIdx].push({
+              type: 'planned',
+              batchKey: draftKey,
+              shipDate,
+              region: sp.name,
+              qty: sp.qty,
+              etaDate: sp.etaDate,
+            });
+          }
+        }
+        plannedShipments.push({
+          batchKey: draftKey,
+          msku: mskuObj.msku,
+          asin: mskuObj.asin,
+          localSku: mskuObj.local_sku,
+          storeName: mskuObj.store_name,
+          productName: mskuObj.product_name,
+          shipDay,
+          shipDate,
+          latestShipDate: shipDate,
+          qty: draftQty,
+          boxes: Math.ceil(draftQty / boxPcs),
+          boxPcs,
+          channelId: draftChan.id,
+          channelName: draftChan.name,
+          warehouseSplits: splits,
+          peakDosAfter: Math.round(simAfter.peakDos * 10) / 10,
+          postDosAfter: Math.round(simAfter.postLandDos * 10) / 10,
+          isDraftEdited: true,
+          advisory: '已按手工草稿锁定',
+          urgency: shipDay <= 3 ? '立即发货' : shipDay <= 14 ? '近期发货' : '滚动排期',
+        });
+        continue;
+      }
+
+      // Evaluate shipping 0 on this cadence slot
+      const baseEval = evalCandidate(shipDay, []);
+      // Skip this cadence slot if stock stays comfortably above lower floor through full landing & next batch handoff
+      if (baseEval.postLandDos >= targetFloor + bandWidth * 0.25 && baseEval.minDosInCycle >= targetMin + 1) {
+        continue;
+      }
+
+      // Upper search bound in boxes
+      const estCycleDemand = sumDemandOverDays(
+        Math.min(totalCalcDays - 1, shipDay + minTransit),
+        targetMax + cadence + 10,
+        dailyDemand,
+        tailAvg
+      );
+      const maxBoxes = Math.max(20, Math.ceil((estCycleDemand * 1.6) / boxPcs));
+
+      // Binary search 1: largest box count whose peak DOS across 5-warehouse landing stays <= targetCeil (strictly below 上限)
+      let loC = 0;
+      let hiC = maxBoxes;
+      while (loC < hiC) {
+        const mid = Math.ceil((loC + hiC) / 2);
+        const res = evalCandidate(shipDay, splitAcrossWarehouses(mid * boxPcs, shipDate, channel));
+        if (res.peakDos <= targetCeil) {
+          loC = mid;
+        } else {
+          hiC = mid - 1;
+        }
+      }
+      const bCeil = loC;
+
+      // Binary search 2: smallest box count that lifts post-landing DOS into the center-upper half of [targetMin, targetMax]
+      // Target postLandDos = targetMin + bandWidth * 0.65 (e.g. 36.5d for [30,40], 39.8d for [30,45])
+      const targetPostGoal = targetMin + bandWidth * 0.65;
+      let loF = 0;
+      let hiF = maxBoxes;
+      while (loF < hiF) {
+        const mid = Math.floor((loF + hiF) / 2);
+        const res = evalCandidate(shipDay, splitAcrossWarehouses(mid * boxPcs, shipDate, channel));
+        if (res.postLandDos >= targetPostGoal) {
+          hiF = mid;
+        } else {
+          loF = mid + 1;
+        }
+      }
+      const bTarget = loF;
+
+      // Strictly respect ceiling bCeil so curve NEVER floats above 上限!
+      let chosenBoxes = Math.min(bTarget, bCeil);
+      let advisory = `精准控幅在 ${targetMin}–${targetMax} 天安全带内`;
+
+      if (chosenBoxes === 0 && baseEval.minDosInCycle < Math.max(5, targetMin - 8)) {
+        // Only allow 1 minimum box if skipping would cause imminent severe stockout (e.g. low velocity + large carton)
+        chosenBoxes = 1;
+        advisory = `单箱(${boxPcs}件)覆盖天数较长，已按最小1箱防断货`;
+      } else if (bTarget > bCeil && chosenBoxes > 0) {
+        advisory = `已按上限 ${targetMax}天 严格控幅，避免5仓叠峰超库容`;
+      }
+
+      if (chosenBoxes <= 0) continue;
+
+      const shipQty = chosenBoxes * boxPcs;
+      const finalSplits = splitAcrossWarehouses(shipQty, shipDate, channel);
+      const finalEval = evalCandidate(shipDay, finalSplits);
+
+      if (firstStockoutDayNoAction !== null && shipDay === 0 && firstStockoutDayNoAction < minTransit) {
+        advisory = `海运最快${minTransit}天到仓，此前有断货风险，建议部分走美森快船/空派应急`;
+      }
+
+      for (const sp of finalSplits) {
+        const arrIdx = shipDay + sp.transitDays;
+        if (arrIdx < totalCalcDays) {
+          plannedArrivalsByDay[arrIdx] += sp.qty;
+          plannedArrivalDetails[arrIdx].push({
+            type: 'planned',
+            batchKey: draftKey,
+            shipDate,
+            region: sp.name,
+            qty: sp.qty,
+            etaDate: sp.etaDate,
+          });
+        }
+      }
+
+      const breachRef = baseEval.firstBreachDay ?? (shipDay + weightedTransit);
+      const latestSafeDay = Math.max(0, breachRef - weightedTransit);
+      const latestShipDate = dates[Math.min(shipDay, latestSafeDay)];
+
+      plannedShipments.push({
+        batchKey: draftKey,
+        msku: mskuObj.msku,
+        asin: mskuObj.asin,
+        localSku: mskuObj.local_sku,
+        storeName: mskuObj.store_name,
+        productName: mskuObj.product_name,
+        shipDay,
+        shipDate,
+        latestShipDate,
+        qty: shipQty,
+        boxes: chosenBoxes,
+        boxPcs,
+        channelId: channel.id,
+        channelName: channel.name,
+        warehouseSplits: finalSplits,
+        peakDosAfter: Math.round(finalEval.peakDos * 10) / 10,
+        postDosAfter: Math.round(finalEval.postLandDos * 10) / 10,
+        isDraftEdited: false,
+        advisory,
+        urgency:
+          shipDay <= 3 || latestSafeDay <= 3
+            ? '立即发货'
+            : shipDay <= 14 || latestSafeDay <= 10
+            ? '近期发货'
+            : '滚动排期',
+      });
+    }
+  }
+
+  // Final daily timeline series with planned shipments included
+  const dailySeries = [];
+  let stockB = startShelf;
+  let inBandDays = 0;
+  let evalDays = 0;
+  let plannedStockoutDays = 0;
+
+  for (let i = 0; i < horizon; i++) {
+    stockB += existingArrivalsByDay[i] + plannedArrivalsByDay[i];
+    const startOfDayB = stockB;
+    const dosB = calcForwardDos(startOfDayB, i, dailyDemand, tailAvg);
+
+    if (i >= maxTransit && next30Avg >= 0.1) {
+      evalDays += 1;
+      if (dosB >= targetMin - 0.5 && dosB <= targetMax + 0.5) {
+        inBandDays += 1;
+      }
+      if (startOfDayB <= 0.1) plannedStockoutDays += 1;
+    }
+
+    dailySeries.push({
+      dayIndex: i,
+      date: dailyMeta[i].date,
+      month: dailyMeta[i].month,
+      demand: Math.round(dailyMeta[i].demand * 100) / 100,
+      baselineDemand: Math.round(dailyMeta[i].baselineDemand * 100) / 100,
+      seasonMult: dailyMeta[i].seasonMult,
+      eventMult: dailyMeta[i].eventMult,
+      events: dailyMeta[i].events,
+      shelfNoAction: shelfNoAction[i],
+      dosNoAction: dosNoAction[i],
+      shelfWithPlan: Math.round(startOfDayB),
+      dosWithPlan: dosB,
+      existingInboundQty: existingArrivalsByDay[i],
+      plannedInboundQty: plannedArrivalsByDay[i],
+      arrivalDetails: [...existingArrivalDetails[i], ...plannedArrivalDetails[i]],
+    });
+
+    stockB = Math.max(0, stockB - dailyDemand[i]);
+  }
+
+  const currentDos = dosNoAction[0] ?? 0;
+  const totalFbaAndInboundDos = calcForwardDos(
+    startShelf + mskuObj.inventory.fba_inbound_total,
+    0,
+    dailyDemand,
+    tailAvg
+  );
+  const health = classifyHealth(currentDos, next30Avg, g, firstStockoutDayNoAction);
+  const nextShipment = plannedShipments[0] || null;
+  const demand30dForecast = Math.round(dailyDemand.slice(0, 30).reduce((s, v) => s + v, 0));
+  const demand60dForecast = Math.round(dailyDemand.slice(0, 60).reduce((s, v) => s + v, 0));
+  const demand90dForecast = Math.round(dailyDemand.slice(0, 90).reduce((s, v) => s + v, 0));
+
+  return {
+    msku: mskuObj.msku,
+    raw: mskuObj,
+    boxPcs,
+    channel,
+    channelId: channel.id,
+    minTransit,
+    weightedTransit,
+    maxTransit,
+    rawWeightedDaily: Math.round(rawWeightedDaily * 100) / 100,
+    neutralBaseline: Math.round(neutralBaseline * 100) / 100,
+    next30Avg: Math.round(next30Avg * 100) / 100,
+    hasManualDaily,
+    stockoutSuggestedDaily,
+    skipReplenish,
+    currentDos,
+    totalFbaAndInboundDos,
+    health,
+    firstStockoutDate: firstStockoutDayNoAction !== null ? dates[firstStockoutDayNoAction] : null,
+    firstStockoutDays: firstStockoutDayNoAction,
+    firstBelow30Date: firstBelow30DayNoAction !== null ? dates[firstBelow30DayNoAction] : null,
+    demand30dForecast,
+    demand60dForecast,
+    demand90dForecast,
+    plannedShipments,
+    nextShipment,
+    dosInBandRate: evalDays > 0 ? Math.round((inBandDays / evalDays) * 100) : 100,
+    plannedStockoutDays,
+    dailySeries,
+  };
+}
+
+/**
+ * Run full portfolio computation:
+ * 1. Simulate all 57 MSKUs
+ * 2. Aggregate by Local SKU for Factory Purchase Order planning & domestic stock coverage checks
+ * 3. Compute executive dashboard KPIs
+ */
+export function runInventoryEngine(snapshot, config) {
+  if (!snapshot || !config) return null;
+  const baseDate = snapshot.meta?.snapshot_date || '2026-11-30';
+  const g = config.global;
+
+  // 1. Simulate all MSKUs
+  const mskuResults = (snapshot.mskus || []).map((m) => simulateMsku(m, config, baseDate));
+  const mskuResultMap = {};
+  for (const r of mskuResults) {
+    mskuResultMap[r.msku] = r;
+  }
+
+  // 2. Aggregate by Local SKU for Purchase Planning & Domestic Stock Allocation
+  const skuPlans = [];
+  const allShipments = [];
+
+  for (const skuInfo of snapshot.local_skus || []) {
+    const sku = skuInfo.local_sku;
+    const sOverride = config.skuOverrides?.[sku] || {};
+    const factoryLeadDays = Number(sOverride.factoryLeadDays || g.defaultFactoryLeadDays || 30);
+    const moq = Number(sOverride.moq || g.defaultMoq || 300);
+    const boxPcs = Number(sOverride.boxPcs || skuInfo.default_box_pcs || 12);
+    const unitCostCny = Number(sOverride.unitCostCny || skuInfo.unit_cost_cny || 65);
+    const purchaseCoverDays = Number(g.purchaseCoverDays || 45);
+
+    const linkedResults = (skuInfo.mskus || [])
+      .map((mk) => mskuResultMap[mk])
+      .filter(Boolean);
+
+    // Collect all planned shipments across linked MSKUs sorted by shipDate
+    const linkedShipments = linkedResults
+      .flatMap((r) => r.plannedShipments)
+      .sort((a, b) => a.shipDay - b.shipDay);
+
+    // Available ready-to-ship inventory
+    const localReady = (skuInfo.local_valid || 0) + (skuInfo.local_qc || 0);
+    const overseaReady = g.includeOverseaInShippable ? (skuInfo.oversea_valid || 0) : 0;
+    const awdReady = g.includeAwdInShippable ? (skuInfo.awd_valid || 0) : 0;
+    const totalReadyPool = localReady + overseaReady + awdReady;
+
+    // Open factory PO arrivals mapped by day
+    const horizon = Math.min(240, Math.max(90, Number(g.simulationHorizonDays) || 180));
+    const poArrivalByDay = new Array(horizon + 10).fill(0);
+    let poOpenMatched = 0;
+
+    for (const po of skuInfo.open_purchase_orders || []) {
+      const q = po.qty_remaining || 0;
+      if (q <= 0) continue;
+      let idx = po.expect_date ? diffDays(po.expect_date, baseDate) : Math.round(factoryLeadDays * 0.6);
+      if (idx < 0) idx = 3;
+      if (idx < poArrivalByDay.length) {
+        poArrivalByDay[idx] += q;
+        poOpenMatched += q;
+      }
+    }
+    // Reconcile any extra purchase_in_transit or purchase_plan from LingXing SCM not in open POs
+    const extraPoQty = Math.max(0, (skuInfo.purchase_in_transit || 0) - poOpenMatched);
+    if (extraPoQty > 0) {
+      const idx = Math.min(poArrivalByDay.length - 1, Math.round(factoryLeadDays * 0.7));
+      poArrivalByDay[idx] += extraPoQty;
+    }
+    const planQty = skuInfo.purchase_plan || 0;
+    if (planQty > 0) {
+      const idx = Math.min(poArrivalByDay.length - 1, factoryLeadDays);
+      poArrivalByDay[idx] += planQty;
+    }
+
+    const totalPoPipeline = poOpenMatched + extraPoQty + planQty;
+
+    // Annotate each planned shipment with domestic/ready-pool stock coverage
+    let runningSupply = totalReadyPool;
+    let lastPoDayApplied = -1;
+    let firstShortageDay = null;
+    let totalShipDemandInPoHorizon = 0;
+    const poHorizonEndDay = factoryLeadDays + purchaseCoverDays;
+
+    for (const sh of linkedShipments) {
+      // Add PO deliveries arriving up to sh.shipDay
+      for (let d = lastPoDayApplied + 1; d <= Math.min(sh.shipDay, poArrivalByDay.length - 1); d++) {
+        runningSupply += poArrivalByDay[d];
+      }
+      lastPoDayApplied = Math.max(lastPoDayApplied, sh.shipDay);
+
+      const stockBeforeShip = runningSupply;
+      const canCover = stockBeforeShip >= sh.qty;
+      const shortageQty = Math.max(0, sh.qty - Math.max(0, stockBeforeShip));
+      runningSupply -= sh.qty;
+
+      if (firstShortageDay === null && runningSupply < 0) {
+        firstShortageDay = sh.shipDay;
+      }
+      if (sh.shipDay <= poHorizonEndDay) {
+        totalShipDemandInPoHorizon += sh.qty;
+      }
+
+      // Attach coverage info directly to shipment record
+      sh.localReadyNow = localReady;
+      sh.overseaAndAwdNow = overseaReady + awdReady;
+      sh.poPipeline = totalPoPipeline;
+      sh.supplyBeforeShip = Math.round(stockBeforeShip);
+      sh.supplyStatus = canCover
+        ? stockBeforeShip >= localReady && localReady >= sh.qty
+          ? '国内现货充足'
+          : '含在途PO/海外仓可满足'
+        : `缺口 ${shortageQty} 件（需先采购/调拨）`;
+      sh.supplyShortage = shortageQty;
+      allShipments.push(sh);
+    }
+
+    // Compute total supply available within `poHorizonEndDay`
+    let poSupplyInHorizon = 0;
+    for (let d = 0; d <= Math.min(poHorizonEndDay, poArrivalByDay.length - 1); d++) {
+      poSupplyInHorizon += poArrivalByDay[d];
+    }
+    const availableInPoHorizon = totalReadyPool + poSupplyInHorizon;
+    const rawPoShortfall = Math.max(0, totalShipDemandInPoHorizon - availableInPoHorizon);
+
+    let suggestedPoQty = 0;
+    if (rawPoShortfall > 0) {
+      suggestedPoQty = roundUpToBox(Math.max(rawPoShortfall, moq), boxPcs);
+    }
+
+    // Apply manual PO draft if present
+    const userPoDraft = config.purchaseDrafts?.[sku];
+    const isPoDraftEdited =
+      userPoDraft !== undefined &&
+      userPoDraft !== null &&
+      userPoDraft.qty !== undefined &&
+      userPoDraft.qty !== '';
+    const finalPoQty = isPoDraftEdited ? Math.max(0, Math.round(Number(userPoDraft.qty))) : suggestedPoQty;
+
+    const latestOrderDay = firstShortageDay !== null ? firstShortageDay - factoryLeadDays : null;
+    const latestOrderDate =
+      latestOrderDay !== null ? addDays(baseDate, Math.max(0, latestOrderDay)) : null;
+    const isOverdueOrder = latestOrderDay !== null && latestOrderDay < 0;
+
+    let poUrgency = '暂无需下单';
+    if (finalPoQty > 0) {
+      if (isOverdueOrder || (latestOrderDay !== null && latestOrderDay <= 7)) {
+        poUrgency = '立即下单';
+      } else if (latestOrderDay !== null && latestOrderDay <= 21) {
+        poUrgency = '近期排产';
+      } else {
+        poUrgency = '远期备货';
+      }
+    }
+
+    const totalNext30Daily = linkedResults.reduce((s, r) => s + r.next30Avg, 0);
+    const totalFbaOnShelf = linkedResults.reduce((s, r) => s + r.raw.inventory.on_shelf, 0);
+    const totalFbaInbound = linkedResults.reduce((s, r) => s + r.raw.inventory.fba_inbound_total, 0);
+    const estAmountCny = Math.round(finalPoQty * unitCostCny);
+    const estAmountUsd = Math.round((estAmountCny / (g.usdCnyRate || 7.25)) * 100) / 100;
+
+    skuPlans.push({
+      localSku: sku,
+      productName: skuInfo.product_name,
+      spu: skuInfo.spu,
+      brand: skuInfo.brand,
+      supplier: skuInfo.supplier || '未维护供应商',
+      buyer: skuInfo.buyer || '-',
+      imageUrl: skuInfo.image_url,
+      linkedMskus: linkedResults.map((r) => ({
+        msku: r.msku,
+        storeName: r.raw.store_name,
+        next30Avg: r.next30Avg,
+        currentDos: r.currentDos,
+        onShelf: r.raw.inventory.on_shelf,
+        fbaInbound: r.raw.inventory.fba_inbound_total,
+        health: r.health,
+      })),
+      factoryLeadDays,
+      moq,
+      boxPcs,
+      unitCostCny,
+      totalNext30Daily: Math.round(totalNext30Daily * 100) / 100,
+      totalFbaOnShelf,
+      totalFbaInbound,
+      localReady,
+      overseaValid: skuInfo.oversea_valid || 0,
+      awdValid: skuInfo.awd_valid || 0,
+      poInTransit: poOpenMatched + extraPoQty,
+      poPlan: planQty,
+      openPurchaseOrders: skuInfo.open_purchase_orders || [],
+      warehouses: skuInfo.warehouses || [],
+      demandInPoHorizon: totalShipDemandInPoHorizon,
+      availableInPoHorizon,
+      rawPoShortfall,
+      suggestedPoQty,
+      finalPoQty,
+      finalBoxes: Math.ceil(finalPoQty / boxPcs),
+      isPoDraftEdited,
+      estAmountCny,
+      estAmountUsd,
+      firstShortageDate: firstShortageDay !== null ? addDays(baseDate, firstShortageDay) : null,
+      latestOrderDate,
+      latestOrderDay,
+      isOverdueOrder,
+      poUrgency,
+      expectedReadyDate: addDays(baseDate, factoryLeadDays),
+    });
+  }
+
+  // Sort shipment plans by urgency / shipDay / qty desc
+  allShipments.sort((a, b) => a.shipDay - b.shipDay || b.qty - a.qty);
+
+  // Sort PO plans by urgency rank, then estAmountCny desc
+  const poRank = { '立即下单': 0, '近期排产': 1, '远期备货': 2, '暂无需下单': 3 };
+  skuPlans.sort(
+    (a, b) =>
+      (poRank[a.poUrgency] ?? 9) - (poRank[b.poUrgency] ?? 9) ||
+      (a.latestOrderDay ?? 999) - (b.latestOrderDay ?? 999) ||
+      b.estAmountCny - a.estAmountCny
+  );
+
+  // 3. Executive Summary KPIs
+  const sellingMskus = mskuResults.filter((r) => r.next30Avg >= 0.1 || r.raw.sales.vol_30 > 0);
+  const healthyCount = sellingMskus.filter((r) => r.health.key === 'healthy').length;
+  const stockoutOrCritical = sellingMskus.filter((r) => r.health.key === 'stockout' || r.health.key === 'critical');
+  const lowCount = sellingMskus.filter((r) => r.health.key === 'low').length;
+  const overstockList = mskuResults.filter((r) => r.health.key === 'overstock' || r.health.key === 'stagnant');
+  const stockoutDistortedList = mskuResults.filter((r) => r.raw.sales.stockout_flag && !r.hasManualDaily);
+
+  const urgentShipments14d = allShipments.filter((s) => s.shipDay <= 14);
+  const urgentShipQty14d = urgentShipments14d.reduce((s, x) => s + x.qty, 0);
+
+  const urgentPos = skuPlans.filter((p) => p.poUrgency === '立即下单' || p.poUrgency === '近期排产');
+  const totalPoBudgetCny = skuPlans.reduce((s, p) => s + p.estAmountCny, 0);
+  const urgentPoBudgetCny = urgentPos.reduce((s, p) => s + p.estAmountCny, 0);
+  const totalPoQty = skuPlans.reduce((s, p) => s + p.finalPoQty, 0);
+
+  const totalOnShelfUnits = mskuResults.reduce((s, r) => s + r.raw.inventory.on_shelf, 0);
+  const totalInboundUnits = mskuResults.reduce((s, r) => s + r.raw.inventory.fba_inbound_total, 0);
+  const totalLocalUnits = skuPlans.reduce((s, p) => s + p.localReady, 0);
+  const totalPoInTransitUnits = skuPlans.reduce((s, p) => s + p.poInTransit, 0);
+  const totalDailyForecast = Math.round(mskuResults.reduce((s, r) => s + r.next30Avg, 0) * 10) / 10;
+
+  return {
+    baseDate,
+    mskuResults,
+    mskuResultMap,
+    allShipments,
+    skuPlans,
+    summary: {
+      totalMskus: mskuResults.length,
+      sellingMskus: sellingMskus.length,
+      healthyCount,
+      healthyRate: sellingMskus.length > 0 ? Math.round((healthyCount / sellingMskus.length) * 100) : 0,
+      criticalCount: stockoutOrCritical.length,
+      lowCount,
+      overstockCount: overstockList.length,
+      stockoutDistortedCount: stockoutDistortedList.length,
+      urgentShipments14dCount: urgentShipments14d.length,
+      urgentShipQty14d,
+      urgentPoCount: urgentPos.length,
+      totalPoQty,
+      totalPoBudgetCny,
+      urgentPoBudgetCny,
+      totalOnShelfUnits,
+      totalInboundUnits,
+      totalLocalUnits,
+      totalPoInTransitUnits,
+      totalDailyForecast,
+    },
+  };
+}
+
+/**
+ * Standalone Listing Replacement (换新链接) Handover Simulation.
+ * Old listing stops receiving new shipments and sells through existing on-shelf + in-transit stock.
+ * Calculates exact new listing first shipment date, factory PO date, 5-warehouse split, and
+ * subsequent steady-state replenishment so the new listing seamlessly takes over right as the old listing sells out.
+ */
+export function simulateListingReplacement(mskuResult, config, options = {}) {
+  if (!mskuResult || !config) return null;
+
+  const g = config.global;
+  const mskuObj = mskuResult.raw;
+  const baseDate = mskuResult.dailySeries?.[0]?.date || '2026-11-30';
+  const horizon = mskuResult.dailySeries.length;
+  const sOverride = config.skuOverrides?.[mskuObj.local_sku] || {};
+
+  const overlapBufferDays = Math.max(0, Math.min(30, Number(options.overlapBufferDays ?? 5)));
+  const alignMode = options.alignMode || 'first'; // 'first' (首仓美西) | 'weighted' (加权均时) | 'full' (全5仓到齐)
+  const newVelocityRatio = Math.max(0.2, Math.min(3.0, Number(options.newVelocityRatio ?? 1.0)));
+  const factoryLeadDays = Math.max(
+    1,
+    Number(options.factoryLeadDays ?? sOverride.factoryLeadDays ?? g.defaultFactoryLeadDays ?? 30)
+  );
+  const channel =
+    (config.channels || []).find((c) => c.id === options.channelId) || mskuResult.channel;
+  const boxPcs = mskuResult.boxPcs || 12;
+
+  const sortedWhs = [...(channel?.warehouses || [])].sort((a, b) => a.transitDays - b.transitDays);
+  const minTransit = sortedWhs[0]?.transitDays || 28;
+  const maxTransit = sortedWhs[sortedWhs.length - 1]?.transitDays || 52;
+  const ratioSum = sortedWhs.reduce((s, w) => s + w.ratio, 0) || 1;
+  const weightedTransit = Math.round(
+    sortedWhs.reduce((s, w) => s + w.transitDays * (w.ratio / ratioSum), 0)
+  );
+  const alignTransitDays =
+    alignMode === 'full' ? maxTransit : alignMode === 'weighted' ? weightedTransit : minTransit;
+
+  // Build extended daily demand array (up to 365 days) so we can find old listing sellout date even beyond 180d
+  const baseDemands = mskuResult.dailySeries.map((pt) => pt.demand);
+  const tailAvg =
+    baseDemands.slice(Math.max(0, baseDemands.length - 30)).reduce((s, v) => s + v, 0) /
+    Math.max(1, Math.min(30, baseDemands.length));
+  const extLen = Math.max(horizon + 90, 365);
+  const extOldDemand = [];
+  const extNewDemand = [];
+  const extDates = [];
+  for (let i = 0; i < extLen; i++) {
+    const dStr = i < horizon ? mskuResult.dailySeries[i].date : addDays(baseDate, i);
+    const oldD = i < horizon ? baseDemands[i] : tailAvg;
+    extDates.push(dStr);
+    extOldDemand.push(oldD);
+    extNewDemand.push(oldD * newVelocityRatio);
+  }
+
+  // Map existing old-listing in-transit shipments
+  const existingArrivals = new Array(extLen).fill(0);
+  for (const sh of mskuObj.in_transit_shipments || []) {
+    if (!sh.qty || sh.qty <= 0) continue;
+    let idx = diffDays(sh.eta_date, baseDate);
+    if (idx < 0) idx = 1;
+    if (idx < extLen) existingArrivals[idx] += sh.qty;
+  }
+
+  // Step 1: Simulate old listing pure depletion (zero new shipments to old listing)
+  const oldShelfExt = new Array(extLen).fill(0);
+  let oldStock = mskuObj.inventory.on_shelf;
+  let oldSelloutDay = null;
+  const hasDemand = mskuResult.next30Avg >= 0.05 || tailAvg >= 0.05;
+
+  for (let i = 0; i < extLen; i++) {
+    oldStock += existingArrivals[i];
+    oldShelfExt[i] = Math.round(oldStock);
+    oldStock = Math.max(0, oldStock - extOldDemand[i]);
+    if (oldSelloutDay === null && hasDemand && oldStock <= 0.001) {
+      oldSelloutDay = i;
+    }
+  }
+
+  const oldSelloutDate = oldSelloutDay !== null ? extDates[oldSelloutDay] : null;
+  const oldSelloutBeyondHorizon = oldSelloutDay !== null && oldSelloutDay >= horizon;
+
+  // Step 2: Calculate ideal handover target date, new listing first shipment date & factory order date
+  const targetArriveDayRaw = oldSelloutDay !== null ? oldSelloutDay - overlapBufferDays : null;
+  const idealShipDayRaw = targetArriveDayRaw !== null ? targetArriveDayRaw - alignTransitDays : null;
+  const actualShipDay = idealShipDayRaw !== null ? Math.max(0, idealShipDayRaw) : null;
+  const shipOverdueDays = idealShipDayRaw !== null && idealShipDayRaw < 0 ? Math.abs(idealShipDayRaw) : 0;
+
+  const idealOrderDayRaw = idealShipDayRaw !== null ? idealShipDayRaw - factoryLeadDays : null;
+  const orderOverdueDays = idealOrderDayRaw !== null && idealOrderDayRaw < 0 ? Math.abs(idealOrderDayRaw) : 0;
+
+  // Earliest date new listing actually becomes sellable if shipped on actualShipDay
+  const actualFirstArriveDay = actualShipDay !== null ? actualShipDay + minTransit : null;
+  const gapDays =
+    oldSelloutDay !== null && actualFirstArriveDay !== null && actualFirstArriveDay > oldSelloutDay
+      ? actualFirstArriveDay - oldSelloutDay
+      : 0;
+
+  // Step 3: Plan new listing first batch + rolling replenishment batches inside [targetMin, targetMax]
+  const targetMin = Math.max(1, Number(g.targetDosMin) || 30);
+  const targetMax = Math.max(targetMin + 2, Number(g.targetDosMax) || 45);
+  const bandWidth = targetMax - targetMin;
+  const targetCeil = targetMax - Math.min(1.0, bandWidth * 0.1);
+  const targetFloor = targetMin + Math.min(1.5, bandWidth * 0.15);
+  const targetPostGoal = targetMin + bandWidth * 0.65;
+  const cadence = Math.max(7, Number(g.shipmentCadenceDays) || 14);
+
+  const newArrivals = new Array(extLen).fill(0);
+  const newArrivalDetails = Array.from({ length: extLen }, () => []);
+  const newBatches = [];
+
+  // Handover day when demand shifts from old listing to new listing (at oldSelloutDay + 1)
+  const handoverStartDay = oldSelloutDay !== null ? oldSelloutDay + 1 : extLen;
+
+  // Helper: simulate new listing inventory with candidate batch on `shipDay`
+  const evalNewCandidate = (shipDay, candSplits, isFirstBatch) => {
+    const tempAdd = new Array(extLen).fill(0);
+    for (const sp of candSplits) {
+      const arrIdx = shipDay + sp.transitDays;
+      if (arrIdx < extLen) tempAdd[arrIdx] += sp.qty;
+    }
+
+    const winStart = Math.min(extLen - 1, shipDay + minTransit);
+    const landFullDay = Math.min(extLen - 1, shipDay + maxTransit);
+    const nextFirstLandDay = Math.min(extLen - 1, shipDay + cadence + minTransit);
+    const simEnd = Math.min(extLen - 1, Math.max(landFullDay + 5, nextFirstLandDay + 5));
+
+    let stNew = 0;
+    let peakDos = 0;
+    let postLandDos = 0;
+    let minDosInCycle = Infinity;
+
+    for (let i = 0; i <= simEnd; i++) {
+      stNew += newArrivals[i] + tempAdd[i];
+      // Demand on new listing starts once old listing sells out (or tiny warm-up during overlap)
+      const activeNewDemand = i >= handoverStartDay ? extNewDemand[i] : 0;
+      if (i >= winStart) {
+        // Compute DOS using new listing demand curve starting from max(i, handoverStartDay)
+        const refIdx = Math.max(i, handoverStartDay);
+        const cd = calcForwardDos(stNew, refIdx, extNewDemand, tailAvg * newVelocityRatio);
+        if (i <= Math.min(extLen - 1, landFullDay + 3) && cd > peakDos) peakDos = cd;
+        if (i === landFullDay) postLandDos = cd;
+        if (i <= nextFirstLandDay && cd < minDosInCycle) minDosInCycle = cd;
+      }
+      stNew = Math.max(0, stNew - activeNewDemand);
+    }
+
+    return {
+      peakDos,
+      postLandDos,
+      minDosInCycle: minDosInCycle === Infinity ? postLandDos : minDosInCycle,
+    };
+  };
+
+  if (actualShipDay !== null && actualShipDay < horizon && hasDemand) {
+    // First handover batch on actualShipDay + subsequent cadence batches
+    const maxShipDay = Math.max(actualShipDay, horizon - minTransit - 3);
+    for (let shipDay = actualShipDay; shipDay <= maxShipDay; shipDay += cadence) {
+      const isFirst = shipDay === actualShipDay;
+      const shipDate = extDates[shipDay];
+      const baseEval = evalNewCandidate(shipDay, [], isFirst);
+
+      if (
+        !isFirst &&
+        baseEval.postLandDos >= targetFloor + bandWidth * 0.25 &&
+        baseEval.minDosInCycle >= targetMin + 1
+      ) {
+        continue;
+      }
+
+      const refDemandDay = Math.max(shipDay + minTransit, handoverStartDay);
+      const estCycleDemand = sumDemandOverDays(
+        Math.min(extLen - 1, refDemandDay),
+        targetMax + cadence + 10,
+        extNewDemand,
+        tailAvg * newVelocityRatio
+      );
+      const maxBoxes = Math.max(20, Math.ceil((estCycleDemand * 1.6) / boxPcs));
+
+      let loC = 0;
+      let hiC = maxBoxes;
+      while (loC < hiC) {
+        const mid = Math.ceil((loC + hiC) / 2);
+        const res = evalNewCandidate(shipDay, splitAcrossWarehouses(mid * boxPcs, shipDate, channel), isFirst);
+        if (res.peakDos <= targetCeil) loC = mid;
+        else hiC = mid - 1;
+      }
+      const bCeil = loC;
+
+      let loF = 0;
+      let hiF = maxBoxes;
+      while (loF < hiF) {
+        const mid = Math.floor((loF + hiF) / 2);
+        const res = evalNewCandidate(shipDay, splitAcrossWarehouses(mid * boxPcs, shipDate, channel), isFirst);
+        if (res.postLandDos >= targetPostGoal) hiF = mid;
+        else loF = mid + 1;
+      }
+      const bTarget = loF;
+
+      let chosenBoxes = Math.min(bTarget, bCeil);
+      if (isFirst && chosenBoxes <= 0) {
+        chosenBoxes = Math.max(1, bTarget);
+      } else if (!isFirst && chosenBoxes === 0 && baseEval.minDosInCycle < Math.max(5, targetMin - 8)) {
+        chosenBoxes = 1;
+      }
+      if (chosenBoxes <= 0) continue;
+
+      const qty = chosenBoxes * boxPcs;
+      const splits = splitAcrossWarehouses(qty, shipDate, channel);
+      const finalEval = evalNewCandidate(shipDay, splits, isFirst);
+
+      for (const sp of splits) {
+        const arrIdx = shipDay + sp.transitDays;
+        if (arrIdx < extLen) {
+          newArrivals[arrIdx] += sp.qty;
+          newArrivalDetails[arrIdx].push({
+            type: isFirst ? 'new_first' : 'new_rolling',
+            shipDate,
+            region: sp.name,
+            qty: sp.qty,
+            etaDate: sp.etaDate,
+          });
+        }
+      }
+
+      newBatches.push({
+        isFirst,
+        label: isFirst ? '新链接首批衔接发货' : '新链接滚动补货',
+        shipDay,
+        shipDate,
+        qty,
+        boxes: chosenBoxes,
+        boxPcs,
+        channelName: channel.name,
+        warehouseSplits: splits,
+        peakDosAfter: Math.round(finalEval.peakDos * 10) / 10,
+        postDosAfter: Math.round(finalEval.postLandDos * 10) / 10,
+      });
+    }
+  }
+
+  // Step 4: Build 180-day dual-track daily series (Old Listing + New Listing + Combined)
+  const series = [];
+  let runOld = mskuObj.inventory.on_shelf;
+  let runNew = 0;
+  for (let i = 0; i < horizon; i++) {
+    runOld += existingArrivals[i];
+    runNew += newArrivals[i];
+
+    const oldStart = Math.round(runOld);
+    const newStart = Math.round(runNew);
+    const combinedStart = oldStart + newStart;
+
+    const oldDemandToday = extOldDemand[i];
+    const newDemandToday = i >= handoverStartDay ? extNewDemand[i] : 0;
+
+    // Combined forward DOS uses oldDemand up to oldSelloutDay, then newDemand afterwards
+    const activeCurveRef = i < handoverStartDay ? extOldDemand : extNewDemand;
+    const activeTail = i < handoverStartDay ? tailAvg : tailAvg * newVelocityRatio;
+
+    const oldDos = calcForwardDos(oldStart, i, extOldDemand, tailAvg);
+    const newDos =
+      newStart > 0
+        ? calcForwardDos(newStart, Math.max(i, handoverStartDay), extNewDemand, tailAvg * newVelocityRatio)
+        : 0;
+    const combinedDos = calcForwardDos(combinedStart, i, activeCurveRef, activeTail);
+
+    series.push({
+      dayIndex: i,
+      date: extDates[i],
+      month: mskuResult.dailySeries[i].month,
+      events: mskuResult.dailySeries[i].events,
+      oldDemand: Math.round(oldDemandToday * 100) / 100,
+      newDemand: Math.round(newDemandToday * 100) / 100,
+      oldShelf: oldStart,
+      oldDos,
+      newShelf: newStart,
+      newDos,
+      combinedShelf: combinedStart,
+      combinedDos,
+      oldInboundQty: existingArrivals[i],
+      newInboundQty: newArrivals[i],
+      newArrivalDetails: newArrivalDetails[i],
+      isOldSelloutDay: oldSelloutDay === i,
+    });
+
+    runOld = Math.max(0, runOld - oldDemandToday);
+    runNew = Math.max(0, runNew - newDemandToday);
+  }
+
+  // Step 5: Check domestic / PO supply coverage for new listing's first batch (can re-label FNSKU!)
+  const firstBatch = newBatches[0] || null;
+  const firstBatchQty = firstBatch?.qty || 0;
+  const localReady = (mskuObj.inventory.local_valid || 0) + (mskuObj.inventory.local_qc || 0);
+  const poInTransit = mskuObj.inventory.purchase_in_transit || 0;
+  const canUseLocalRelabel = firstBatchQty > 0 && localReady >= firstBatchQty;
+  const canUseLocalPlusPo = firstBatchQty > 0 && localReady + poInTransit >= firstBatchQty;
+  const needNewPoQty =
+    firstBatchQty > 0 ? roundUpToBox(Math.max(0, firstBatchQty - localReady - poInTransit), boxPcs) : 0;
+
+  let statusLevel = 'ready'; // 'ready' | 'urgent' | 'gap' | 'no_sellout'
+  let statusSummary = '';
+  if (!hasDemand) {
+    statusLevel = 'no_sellout';
+    statusSummary = '当前老链接预测日销为 0，无法测算售罄日期，可先在上方填入预期日销';
+  } else if (oldSelloutDay === null) {
+    statusLevel = 'no_sellout';
+    statusSummary = '老链接库存可售超过 365 天，暂不触发换新链接发运点';
+  } else if (gapDays > 0) {
+    statusLevel = 'gap';
+    statusSummary = `老链接将于 ${oldSelloutDate} 清完，按当前渠道已晚发 ${shipOverdueDays} 天，即使今日立即发运预计仍有 ${gapDays} 天断档；建议立即切换美森快船或空派头批衔接！`;
+  } else if (shipOverdueDays > 0) {
+    statusLevel = 'urgent';
+    statusSummary = `已超过提前 ${overlapBufferDays} 天缓冲的理想发运日 ${shipOverdueDays} 天，建议立即安排新链接首批发货，仍可在老链接 ${oldSelloutDate} 清完前接上！`;
+  } else if (actualShipDay <= 7) {
+    statusLevel = 'urgent';
+    statusSummary = `距离新链接首批海运发运日（${extDates[actualShipDay]}）仅剩 ${actualShipDay} 天，请尽快备货贴新 FNSKU 标并建仓！`;
+  } else {
+    statusLevel = 'ready';
+    statusSummary = `时间充裕：老链接预计 ${oldSelloutDate} 清完，新链接于 ${extDates[actualShipDay]} 发出首批 ${firstBatchQty.toLocaleString()} 件，首仓 ${extDates[actualFirstArriveDay]} 上架，无缝接棒！`;
+  }
+
+  return {
+    baseDate,
+    overlapBufferDays,
+    alignMode,
+    alignTransitDays,
+    newVelocityRatio,
+    factoryLeadDays,
+    channel,
+    minTransit,
+    weightedTransit,
+    maxTransit,
+    oldSelloutDay,
+    oldSelloutDate,
+    oldSelloutBeyondHorizon,
+    targetArriveDate: targetArriveDayRaw !== null ? addDays(baseDate, targetArriveDayRaw) : null,
+    idealShipDate: idealShipDayRaw !== null ? addDays(baseDate, idealShipDayRaw) : null,
+    actualShipDay,
+    actualShipDate: actualShipDay !== null ? extDates[actualShipDay] : null,
+    shipOverdueDays,
+    idealOrderDate: idealOrderDayRaw !== null ? addDays(baseDate, idealOrderDayRaw) : null,
+    orderOverdueDays,
+    actualFirstArriveDay,
+    actualFirstArriveDate: actualFirstArriveDay !== null ? extDates[actualFirstArriveDay] : null,
+    gapDays,
+    firstBatch,
+    newBatches,
+    localReady,
+    poInTransit,
+    canUseLocalRelabel,
+    canUseLocalPlusPo,
+    needNewPoQty,
+    statusLevel,
+    statusSummary,
+    series,
+  };
+}

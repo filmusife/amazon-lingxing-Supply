@@ -1,0 +1,23 @@
+# 严禁上传任何本地拉取的领星业务数据、个人配置与草稿
+data/
+*.snapshot.json
+
+# 严禁上传任何 MCP 密钥配置与环境变量文件
+mcp.local.json
+mcp_config.json
+*mcp_config*
+.env
+.env.*
+
+# 忽略本地临时脚本
+scripts/
+
+# 依赖与构建产物
+node_modules/
+web/node_modules/
+web/dist/
+
+# 日志与系统文件
+*.log
+.DS_Store
+Thumbs.db

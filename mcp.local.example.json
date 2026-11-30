@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "LingXing-MCP": {
+      "type": "streamableHttp",
+      "url": "https://openmcp.lingxing.com/mcp-servers/lingxing-mcp",
+      "headers": {
+        "X-Mcp-Key": "YOUR_LINGXING_MCP_KEY_HERE"
+      }
+    }
+  }
+}
