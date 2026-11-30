@@ -149,7 +149,7 @@ export function classifyHealth(currentDos, next30Avg, configGlobal, firstStockou
  * - Pass A: Do-nothing trajectory (existing on-shelf + reconciled in-transit FBA shipments)
  * - Pass B: Recommended 5-warehouse staggered shipment schedule keeping on-shelf DOS in 30-45d band
  */
-export function simulateMsku(mskuObj, config, baseDate) {
+export function simulateMsku(mskuObj, config, baseDate, syncedDealEvents = []) {
   const g = config.global;
   const horizon = Math.min(240, Math.max(90, Number(g.simulationHorizonDays) || 180));
   const mOverride = config.mskuOverrides?.[mskuObj.msku] || {};
@@ -218,8 +218,9 @@ export function simulateMsku(mskuObj, config, baseDate) {
     neutralBaseline = g.deseasonalizeBaseline ? rawWeightedDaily / currentSeasonFactor : rawWeightedDaily;
   }
 
-  // Active events applicable to this MSKU
-  const activeEvents = (config.events || []).filter((evt) => {
+  // Active events applicable to this MSKU: merge synced Amazon scheduled deals + custom forecast events
+  const allCandidateEvents = [...(syncedDealEvents || []), ...(config.events || [])];
+  const activeEvents = allCandidateEvents.filter((evt) => {
     if (!evt.enabled) return false;
     if (evt.scopeType === 'all') return true;
     if (evt.scopeType === 'stores') return (evt.scopeValues || []).includes(mskuObj.store_name);
@@ -243,7 +244,12 @@ export function simulateMsku(mskuObj, config, baseDate) {
 
     for (const evt of activeEvents) {
       if (dStr >= evt.startDate && dStr <= evt.endDate) {
-        matchedEvents.push({ id: evt.id, name: evt.name, type: evt.type });
+        matchedEvents.push({
+          id: evt.id,
+          name: evt.name,
+          type: evt.type,
+          source: evt.source || 'custom',
+        });
         if (evt.mode === 'extra') {
           extraUnits += Number(evt.extraDailyUnits) || 0;
         } else {
@@ -656,8 +662,31 @@ export function runInventoryEngine(snapshot, config) {
   const baseDate = snapshot.meta?.snapshot_date || '2026-11-30';
   const g = config.global;
 
+  // 0. Build active synced Amazon Deal events (automatically excludes canceled deals & respects user multiplier overrides)
+  const syncedOverrides = config.syncedDealOverrides || {};
+  const syncedDealEvents = (snapshot.synced_deals || [])
+    .filter((d) => !d.isCanceled)
+    .map((d) => {
+      const ov = syncedOverrides[d.promotionId] || {};
+      return {
+        id: `synced_${d.promotionId}`,
+        promotionId: d.promotionId,
+        name: `[已报名] ${d.name || d.dealType}`,
+        type: d.dealType || '已报名秒杀',
+        source: 'synced',
+        startDate: d.startDate,
+        endDate: d.endDate,
+        scopeType: 'mskus',
+        scopeValues: d.mskus || [],
+        mode: ov.mode || 'multiplier',
+        multiplier: ov.multiplier !== undefined ? Number(ov.multiplier) : Number(d.defaultMultiplier || 1.5),
+        extraDailyUnits: ov.extraDailyUnits !== undefined ? Number(ov.extraDailyUnits) : 0,
+        enabled: ov.enabled !== undefined ? Boolean(ov.enabled) : true,
+      };
+    });
+
   // 1. Simulate all MSKUs
-  const mskuResults = (snapshot.mskus || []).map((m) => simulateMsku(m, config, baseDate));
+  const mskuResults = (snapshot.mskus || []).map((m) => simulateMsku(m, config, baseDate, syncedDealEvents));
   const mskuResultMap = {};
   for (const r of mskuResults) {
     mskuResultMap[r.msku] = r;

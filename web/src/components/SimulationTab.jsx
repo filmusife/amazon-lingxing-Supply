@@ -10,6 +10,12 @@ import {
   ArrowRightLeft,
   Factory,
   Clock,
+  Pin,
+  PinOff,
+  Copy,
+  Check,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import { simulateListingReplacement } from '../engine/inventoryEngine';
 
@@ -22,7 +28,9 @@ export default function SimulationTab({
 }) {
   const [metricMode, setMetricMode] = useState('dos'); // 'dos' | 'units'
   const [replacementMode, setReplacementMode] = useState(false);
-  const [hoverIdx, setHoverIdx] = useState(null);
+  const [activeDayIdx, setActiveDayIdx] = useState(0); // Persistent inspected day (never clears on mouse leave!)
+  const [isPinned, setIsPinned] = useState(false);
+  const [copiedDay, setCopiedDay] = useState(false);
 
   // Listing replacement handover parameters (local What-If controls)
   const [repOverlapDays, setRepOverlapDays] = useState(5);
@@ -175,7 +183,54 @@ export default function SimulationTab({
     return ticks;
   }, [series]);
 
-  const hovered = hoverIdx !== null ? series[hoverIdx] : null;
+  const safeDayIdx = Math.max(0, Math.min(series.length - 1, activeDayIdx));
+  const inspected = series[safeDayIdx] || null;
+
+  const handleStepDay = (delta) => {
+    setActiveDayIdx((cur) => Math.max(0, Math.min(series.length - 1, cur + delta)));
+    setIsPinned(true);
+  };
+
+  const handleCopyDetail = async () => {
+    if (!inspected) return;
+    let lines = [];
+    if (replacementMode) {
+      lines = [
+        `[${activeResult.msku} · 换新链接推演] 日期: ${inspected.date}`,
+        `老链接架上: ${inspected.oldShelf.toLocaleString()}件 (${inspected.oldDos}天) | 新链接架上: ${inspected.newShelf.toLocaleString()}件 (${inspected.newDos}天) | 合计: ${inspected.combinedShelf.toLocaleString()}件 (${inspected.combinedDos}天)`,
+      ];
+      if (inspected.newArrivalDetails?.length > 0) {
+        lines.push(
+          '当日新链接到仓: ' +
+            inspected.newArrivalDetails
+              .map((ad) => `${ad.type === 'new_first' ? '首批' : '滚动'}[${ad.region}] +${ad.qty}件`)
+              .join('；')
+        );
+      }
+    } else {
+      lines = [
+        `[${activeResult.msku}] 日期: ${inspected.date}`,
+        `预测日销: ${inspected.demand}件 (季节×${inspected.seasonMult}${inspected.eventMult !== 1 ? `, 活动×${inspected.eventMult}` : ''})`,
+        `按计划架上: ${inspected.shelfWithPlan.toLocaleString()}件 (${inspected.dosWithPlan}天) | 不发新货: ${inspected.shelfNoAction.toLocaleString()}件 (${inspected.dosNoAction}天)`,
+      ];
+      if (inspected.arrivalDetails?.length > 0) {
+        lines.push(
+          '当日到仓明细: ' +
+            inspected.arrivalDetails
+              .map((ad) => `${ad.type === 'existing' ? '在途' : '计划'}[${ad.region}] +${ad.qty}件`)
+              .join('；')
+        );
+      }
+      if (inspected.events?.length > 0) {
+        lines.push('当日活动: ' + inspected.events.map((e) => e.name).join(' / '));
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      setCopiedDay(true);
+      setTimeout(() => setCopiedDay(false), 1800);
+    } catch {}
+  };
 
   return (
     <div className="space-y-5">
@@ -556,7 +611,6 @@ export default function SimulationTab({
           <svg
             viewBox={`0 0 ${W} ${H}`}
             className="w-full min-w-[720px] h-auto select-none"
-            onMouseLeave={() => setHoverIdx(null)}
           >
             {/* Event / Promotion Shaded Zones */}
             {series.map((pt, i) =>
@@ -724,39 +778,39 @@ export default function SimulationTab({
               </g>
             ))}
 
-            {/* Interactive Hover Crosshair */}
-            {hoverIdx !== null && hovered && (
+            {/* Interactive Crosshair (persists on activeDayIdx; solid indigo when pinned by click) */}
+            {inspected && (
               <g>
                 <line
-                  x1={xOf(hoverIdx)}
-                  x2={xOf(hoverIdx)}
+                  x1={xOf(safeDayIdx)}
+                  x2={xOf(safeDayIdx)}
                   y1={padT}
                   y2={padT + plotH}
-                  stroke="#475569"
-                  strokeWidth="1"
-                  strokeDasharray="3 3"
+                  stroke={isPinned ? '#4f46e5' : '#475569'}
+                  strokeWidth={isPinned ? '1.6' : '1'}
+                  strokeDasharray={isPinned ? undefined : '3 3'}
                 />
                 {replacementMode ? (
                   <>
                     <circle
-                      cx={xOf(hoverIdx)}
-                      cy={yOf(metricMode === 'dos' ? hovered.combinedDos : hovered.combinedShelf)}
+                      cx={xOf(safeDayIdx)}
+                      cy={yOf(metricMode === 'dos' ? inspected.combinedDos : inspected.combinedShelf)}
                       r="4.5"
                       fill="#0f766e"
                       stroke="#fff"
                       strokeWidth="2"
                     />
                     <circle
-                      cx={xOf(hoverIdx)}
-                      cy={yOf(metricMode === 'dos' ? hovered.newDos : hovered.newShelf)}
+                      cx={xOf(safeDayIdx)}
+                      cy={yOf(metricMode === 'dos' ? inspected.newDos : inspected.newShelf)}
                       r="3.8"
                       fill="#7c3aed"
                       stroke="#fff"
                       strokeWidth="1.5"
                     />
                     <circle
-                      cx={xOf(hoverIdx)}
-                      cy={yOf(metricMode === 'dos' ? hovered.oldDos : hovered.oldShelf)}
+                      cx={xOf(safeDayIdx)}
+                      cy={yOf(metricMode === 'dos' ? inspected.oldDos : inspected.oldShelf)}
                       r="3.2"
                       fill="#f43f5e"
                       stroke="#fff"
@@ -766,16 +820,16 @@ export default function SimulationTab({
                 ) : (
                   <>
                     <circle
-                      cx={xOf(hoverIdx)}
-                      cy={yOf(metricMode === 'dos' ? hovered.dosWithPlan : hovered.shelfWithPlan)}
+                      cx={xOf(safeDayIdx)}
+                      cy={yOf(metricMode === 'dos' ? inspected.dosWithPlan : inspected.shelfWithPlan)}
                       r="4.5"
                       fill="#0f766e"
                       stroke="#fff"
                       strokeWidth="2"
                     />
                     <circle
-                      cx={xOf(hoverIdx)}
-                      cy={yOf(metricMode === 'dos' ? hovered.dosNoAction : hovered.shelfNoAction)}
+                      cx={xOf(safeDayIdx)}
+                      cy={yOf(metricMode === 'dos' ? inspected.dosNoAction : inspected.shelfNoAction)}
                       r="3.5"
                       fill="#f43f5e"
                       stroke="#fff"
@@ -786,7 +840,7 @@ export default function SimulationTab({
               </g>
             )}
 
-            {/* Invisible Hover Capture Rects */}
+            {/* Invisible Hover & Click-to-Pin Capture Rects */}
             {series.map((_, i) => (
               <rect
                 key={`hit-${i}`}
@@ -795,7 +849,18 @@ export default function SimulationTab({
                 width={plotW / series.length + 1}
                 height={plotH}
                 fill="transparent"
-                onMouseEnter={() => setHoverIdx(i)}
+                className="cursor-crosshair"
+                onMouseEnter={() => {
+                  if (!isPinned) setActiveDayIdx(i);
+                }}
+                onClick={() => {
+                  if (isPinned && safeDayIdx === i) {
+                    setIsPinned(false);
+                  } else {
+                    setActiveDayIdx(i);
+                    setIsPinned(true);
+                  }
+                }}
               />
             ))}
           </svg>
@@ -839,75 +904,145 @@ export default function SimulationTab({
                 </span>
               </div>
             )}
-            <span className="text-[11px] text-slate-400">悬停曲线查看任意单日库存与到仓明细</span>
+            <span className="text-[11px] text-slate-400">
+              悬停曲线实时查看 · 点击曲线可锁定单日方便复制明细
+            </span>
           </div>
 
-          {/* Hover Detail Card */}
-          {hovered && (
-            <div className="mt-3 p-3 rounded-lg bg-slate-900 text-slate-100 text-xs flex flex-wrap items-center justify-between gap-4">
-              {replacementMode ? (
-                <>
-                  <div className="flex flex-wrap items-center gap-4">
-                    <span className="font-bold text-white text-sm">{hovered.date}</span>
-                    <span>
-                      老链接架上: <strong className="text-rose-300">{hovered.oldShelf.toLocaleString()}件 ({hovered.oldDos}天)</strong>
+          {/* Persistent Detail Card (Never disappears on mouse leave; selectable text + copy button + day stepping) */}
+          {inspected && (
+            <div className="mt-3 p-3.5 rounded-xl bg-slate-900 text-slate-100 text-xs select-text space-y-2 border border-slate-700/80">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => handleStepDay(-1)}
+                      disabled={safeDayIdx <= 0}
+                      className="p-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 cursor-pointer"
+                      title="前一天"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="font-bold text-white text-sm px-1.5 tabular-nums">
+                      {inspected.date}
                     </span>
-                    <span>
-                      新链接架上: <strong className="text-violet-300">{hovered.newShelf.toLocaleString()}件 ({hovered.newDos}天)</strong>
-                    </span>
-                    <span>
-                      老+新合计: <strong className="text-emerald-300">{hovered.combinedShelf.toLocaleString()}件 ({hovered.combinedDos}天)</strong>
-                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleStepDay(1)}
+                      disabled={safeDayIdx >= series.length - 1}
+                      className="p-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 cursor-pointer"
+                      title="后一天"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
                   </div>
-                  {hovered.newArrivalDetails?.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {hovered.newArrivalDetails.map((ad, idx) => (
+
+                  {replacementMode ? (
+                    <>
+                      <span>
+                        老链接架上: <strong className="text-rose-300">{inspected.oldShelf.toLocaleString()}件 ({inspected.oldDos}天)</strong>
+                      </span>
+                      <span>
+                        新链接架上: <strong className="text-violet-300">{inspected.newShelf.toLocaleString()}件 ({inspected.newDos}天)</strong>
+                      </span>
+                      <span>
+                        老+新合计: <strong className="text-emerald-300">{inspected.combinedShelf.toLocaleString()}件 ({inspected.combinedDos}天)</strong>
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span>
+                        预测日销: <strong className="text-amber-300">{inspected.demand}</strong> 件
+                        （季节×{inspected.seasonMult}{inspected.eventMult !== 1 ? ` · 活动×${inspected.eventMult}` : ''}）
+                      </span>
+                      <span>
+                        按计划架上: <strong className="text-emerald-300">{inspected.shelfWithPlan.toLocaleString()}件 ({inspected.dosWithPlan}天)</strong>
+                      </span>
+                      <span>
+                        不发新货: <strong className="text-rose-300">{inspected.shelfNoAction.toLocaleString()}件 ({inspected.dosNoAction}天)</strong>
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                {/* Pin Status & One-Click Copy */}
+                <div className="flex items-center gap-2 shrink-0 select-none">
+                  {isPinned ? (
+                    <button
+                      type="button"
+                      onClick={() => setIsPinned(false)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-indigo-500/30 hover:bg-indigo-500/40 text-indigo-200 text-[11px] font-medium cursor-pointer"
+                      title="解除日期锁定，恢复悬停切换"
+                    >
+                      <PinOff className="w-3 h-3" /> 已锁定 · 点此解锁
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setIsPinned(true)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] cursor-pointer"
+                      title="锁定当前日期（或直接点击上方曲线锁定）"
+                    >
+                      <Pin className="w-3 h-3" /> 锁定当日
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleCopyDetail}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600/85 hover:bg-emerald-600 text-white text-[11px] font-medium cursor-pointer"
+                    title="一键复制当前日期完整库存与到仓明细"
+                  >
+                    {copiedDay ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                    {copiedDay ? '已复制' : '复制明细'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Arrivals & Active Events Row */}
+              {((replacementMode && inspected.newArrivalDetails?.length > 0) ||
+                (!replacementMode && (inspected.arrivalDetails?.length > 0 || inspected.events?.length > 0))) && (
+                <div className="pt-1.5 border-t border-slate-800 flex flex-wrap items-center gap-2">
+                  {replacementMode
+                    ? inspected.newArrivalDetails?.map((ad, idx) => (
                         <span
                           key={idx}
                           className="px-2 py-0.5 rounded text-[11px] font-medium bg-violet-500/30 text-violet-200"
                         >
-                          {ad.type === 'new_first' ? '新链接首批' : '新链接滚动'}[{ad.region}] +{ad.qty}件
+                          {ad.type === 'new_first' ? '新链接首批' : '新链接滚动'}[{ad.region}] +{ad.qty}件 (发于 {ad.shipDate})
                         </span>
-                      ))}
-                    </div>
-                  )}
-                </>
-              ) : (
-                <>
-                  <div className="flex flex-wrap items-center gap-4">
-                    <span className="font-bold text-white text-sm">{hovered.date}</span>
-                    <span>
-                      预测日销: <strong className="text-amber-300">{hovered.demand}</strong> 件
-                      （季节×{hovered.seasonMult}{hovered.eventMult !== 1 ? ` · 活动×${hovered.eventMult}` : ''}）
-                    </span>
-                    <span>
-                      按计划架上: <strong className="text-emerald-300">{hovered.shelfWithPlan.toLocaleString()}件 ({hovered.dosWithPlan}天)</strong>
-                    </span>
-                    <span>
-                      不发新货: <strong className="text-rose-300">{hovered.shelfNoAction.toLocaleString()}件 ({hovered.dosNoAction}天)</strong>
-                    </span>
-                  </div>
-                  {hovered.arrivalDetails?.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {hovered.arrivalDetails.map((ad, idx) => (
-                        <span
-                          key={idx}
-                          className={`px-2 py-0.5 rounded text-[11px] font-medium ${
-                            ad.type === 'existing' ? 'bg-sky-500/20 text-sky-200' : 'bg-indigo-500/30 text-indigo-200'
-                          }`}
-                        >
-                          {ad.type === 'existing' ? `在途[${ad.region}]` : `计划[${ad.region}]`} +{ad.qty}件
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  {hovered.events?.length > 0 && (
-                    <div className="flex items-center gap-1 text-pink-300">
-                      <Sparkles className="w-3.5 h-3.5" />
-                      {hovered.events.map((e) => e.name).join(' / ')}
-                    </div>
-                  )}
-                </>
+                      ))
+                    : (
+                      <>
+                        {inspected.arrivalDetails?.map((ad, idx) => (
+                          <span
+                            key={idx}
+                            className={`px-2 py-0.5 rounded text-[11px] font-medium ${
+                              ad.type === 'existing' ? 'bg-sky-500/20 text-sky-200' : 'bg-indigo-500/30 text-indigo-200'
+                            }`}
+                          >
+                            {ad.type === 'existing'
+                              ? `在途[${ad.region} · ${ad.shipmentId || ''}]`
+                              : `计划[${ad.region} · 发于${ad.shipDate}]`}{' '}
+                            +{ad.qty}件
+                          </span>
+                        ))}
+                        {inspected.events?.map((ev, idx) => (
+                          <span
+                            key={`evtag-${idx}`}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium ${
+                              ev.source === 'synced'
+                                ? 'bg-indigo-500/30 text-indigo-200'
+                                : 'bg-pink-500/25 text-pink-200'
+                            }`}
+                          >
+                            <Sparkles className="w-3 h-3" />
+                            {ev.name}
+                          </span>
+                        ))}
+                      </>
+                    )}
+                </div>
               )}
             </div>
           )}

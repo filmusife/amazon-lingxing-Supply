@@ -132,6 +132,21 @@ export default function SettingsTab({
     });
   };
 
+  const updateSyncedDealOverride = (promotionId, patch) => {
+    const prev = config.syncedDealOverrides?.[promotionId] || {};
+    onChangeConfig({
+      ...config,
+      syncedDealOverrides: {
+        ...(config.syncedDealOverrides || {}),
+        [promotionId]: { ...prev, ...patch },
+      },
+    });
+  };
+
+  const syncedDeals = snapshot?.synced_deals || [];
+  const activeSyncedCount = syncedDeals.filter((d) => !d.isCanceled).length;
+  const canceledSyncedCount = syncedDeals.filter((d) => d.isCanceled).length;
+
   const toggleStoreSelection = (st) => {
     setNewEvt((prev) => ({
       ...prev,
@@ -497,11 +512,171 @@ export default function SettingsTab({
         </div>
       </div>
 
-      {/* Section 4: Promotions, Lightning Deals & Big Events Calendar */}
+      {/* Section 4A: Amazon Scheduled Deals Synced Live from LingXing MCP */}
+      <div className="bg-white rounded-xl border border-indigo-200 p-5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div className="flex items-center gap-2 flex-wrap">
+            <Sparkles className="w-4 h-4 text-indigo-600" />
+            <h3 className="text-sm font-bold text-slate-900">
+              亚马逊已报名秒杀活动（领星 MCP 实时同步 · 可独立设倍率）
+            </h3>
+            <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-semibold">
+              有效 {activeSyncedCount} 场{canceledSyncedCount > 0 ? ` · 已取消 ${canceledSyncedCount} 场` : ''}
+            </span>
+          </div>
+          <span className="text-[11px] text-slate-500">
+            每次点右上角「获取最新数据」自动刷新；若活动被取消/撤回会自动剔除，未取消活动保留你设定的倍率
+          </span>
+        </div>
+
+        {syncedDeals.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-indigo-200 bg-indigo-50/30 p-4 text-xs text-slate-600">
+            {snapshot?.synced_deals === undefined
+              ? '当前快照尚未包含已报名秒杀数据，请点击右上角「获取最新数据」自动从领星 MCP 拉取。'
+              : `当前负责人（${snapshot?.meta?.principal_name}）在领星中暂无进行中或未开始的亚马逊已报名秒杀活动。`}
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {syncedDeals.map((deal) => {
+              const ov = config.syncedDealOverrides?.[deal.promotionId] || {};
+              const isEnabled = !deal.isCanceled && (ov.enabled !== undefined ? Boolean(ov.enabled) : true);
+              const mode = ov.mode || 'multiplier';
+              const multiplier =
+                ov.multiplier !== undefined ? ov.multiplier : deal.defaultMultiplier || 1.5;
+              const extraDailyUnits = ov.extraDailyUnits !== undefined ? ov.extraDailyUnits : 0;
+
+              return (
+                <div
+                  key={deal.promotionId}
+                  className={`rounded-lg border p-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
+                    deal.isCanceled
+                      ? 'border-slate-200 bg-slate-100/80 opacity-65'
+                      : isEnabled
+                      ? 'border-indigo-200 bg-indigo-50/35'
+                      : 'border-slate-200 bg-slate-50 opacity-75'
+                  }`}
+                >
+                  <div className="flex items-start gap-3 min-w-0 flex-1">
+                    <input
+                      type="checkbox"
+                      disabled={deal.isCanceled}
+                      checked={isEnabled}
+                      onChange={(e) =>
+                        updateSyncedDealOverride(deal.promotionId, { enabled: e.target.checked })
+                      }
+                      className="w-4 h-4 mt-0.5 rounded accent-indigo-600 cursor-pointer disabled:cursor-not-allowed"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className={`font-bold ${
+                            deal.isCanceled ? 'line-through text-slate-500' : 'text-slate-900'
+                          }`}
+                        >
+                          {deal.name}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 text-[10px] font-semibold">
+                          {deal.dealType}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                            deal.isCanceled
+                              ? 'bg-red-100 text-red-700'
+                              : deal.status === 1
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : 'bg-sky-100 text-sky-700'
+                          }`}
+                        >
+                          {deal.isCanceled ? `${deal.statusText} (不计入推演)` : deal.statusText}
+                          {deal.originStatus ? ` · ${deal.originStatus}` : ''}
+                        </span>
+                        <span className="text-slate-700 font-semibold">
+                          {deal.startDate} ~ {deal.endDate}
+                        </span>
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                        <span className="text-[11px] text-slate-500 mr-1">涉及 MSKU:</span>
+                        {(deal.mskus || []).map((mk) => (
+                          <span
+                            key={mk}
+                            className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-700 text-[10px] font-medium"
+                          >
+                            {mk}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Per-Deal Multiplier / Extra Daily Units Control */}
+                  {!deal.isCanceled && (
+                    <div className="flex items-center gap-1.5 bg-white border border-indigo-200 rounded-lg px-2.5 py-1.5 shrink-0">
+                      <select
+                        value={mode}
+                        onChange={(e) =>
+                          updateSyncedDealOverride(deal.promotionId, { mode: e.target.value })
+                        }
+                        className="text-[11px] text-slate-700 bg-transparent focus:outline-none cursor-pointer"
+                      >
+                        <option value="multiplier">日销倍率</option>
+                        <option value="extra">日增件数</option>
+                      </select>
+                      {mode === 'multiplier' ? (
+                        <div className="flex items-center gap-1">
+                          <span className="text-indigo-600 font-bold">×</span>
+                          <input
+                            type="number"
+                            step="0.1"
+                            min="1"
+                            max="10"
+                            value={multiplier}
+                            onChange={(e) =>
+                              updateSyncedDealOverride(deal.promotionId, {
+                                multiplier: Math.max(0.5, Number(e.target.value) || 1),
+                              })
+                            }
+                            className="w-14 px-1.5 py-0.5 border border-slate-300 rounded text-center font-bold text-indigo-700 tabular-nums"
+                          />
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1">
+                          <span className="text-indigo-600 font-bold">+</span>
+                          <input
+                            type="number"
+                            step="5"
+                            min="0"
+                            value={extraDailyUnits}
+                            onChange={(e) =>
+                              updateSyncedDealOverride(deal.promotionId, {
+                                extraDailyUnits: Math.max(0, Number(e.target.value) || 0),
+                              })
+                            }
+                            className="w-16 px-1.5 py-0.5 border border-slate-300 rounded text-center font-bold text-indigo-700 tabular-nums"
+                          />
+                          <span className="text-[10px] text-slate-400">件/天</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Section 4B: Custom Forecast Promotions & Big Events Calendar */}
       <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs">
-        <div className="flex items-center gap-2 mb-3">
-          <Sparkles className="w-4 h-4 text-pink-600" />
-          <h3 className="text-sm font-bold text-slate-900">秒杀活动（LD / BD / 7DD）与大促日历管理</h3>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-pink-600" />
+            <h3 className="text-sm font-bold text-slate-900">
+              自定义预测秒杀 / 大促计划（运营预计 · 不受领星同步覆盖）
+            </h3>
+          </div>
+          <span className="text-[11px] text-slate-500">
+            用于提前预估尚未报名的秒杀、Prime Day / 春促 / 站外放量等备货需求
+          </span>
         </div>
 
         {/* Existing Events List */}

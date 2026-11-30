@@ -185,9 +185,10 @@ export default function App() {
       } else {
         setSelectedMsku(null);
       }
+      const dealCount = data.snapshot.meta.synced_deals_count ?? (data.snapshot.synced_deals || []).filter((d) => !d.isCanceled).length;
       showToast(
         'success',
-        `已通过领星 MCP 同步「${data.snapshot.meta.principal_name} · ${data.snapshot.meta.marketplace_name || siteName}站」最新数据：${data.snapshot.meta.msku_count} 个 FBA MSKU（${data.snapshot.meta.synced_at}）`
+        `已通过领星 MCP 同步「${data.snapshot.meta.principal_name} · ${data.snapshot.meta.marketplace_name || siteName}站」最新数据：${data.snapshot.meta.msku_count} 个 FBA MSKU、${dealCount} 场已报名秒杀（${data.snapshot.meta.synced_at}）`
       );
     } catch (e) {
       showToast('error', `获取最新数据失败：${e.message}`);
