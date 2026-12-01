@@ -47,6 +47,14 @@
       ]
     },
     {
+      "id": "ocean_single_wh",
+      "name": "单仓直发·海运锁仓模板",
+      "description": "单仓合仓/美西锁仓直发（100%集中入单仓，可自由修改头程+上架天数）",
+      "warehouses": [
+        { "code": "SINGLE", "name": "单仓直达 (合仓/锁仓)", "ratio": 1.0, "transitDays": 32 }
+      ]
+    },
+    {
       "id": "air_express",
       "name": "空派直发（紧急救火）",
       "description": "断货应急小批空派，约10-14天快速上架",

@@ -321,9 +321,17 @@ export default function ShipmentPlanTab({
                           <td colSpan="9" className="px-6 py-3">
                             <div className="text-[11px] font-semibold text-slate-700 mb-2 flex items-center gap-2">
                               <Ship className="w-3.5 h-3.5 text-indigo-600" />
-                              本批 5 仓分仓明细拆解（发运日 {s.shipDate}，总计 {s.qty.toLocaleString()} 件 / {s.boxes} 箱）
+                              本批入仓明细拆解（发运日 {s.shipDate}，总计 {s.qty.toLocaleString()} 件 / {s.boxes} 箱 · {s.warehouseSplits.length}仓）
                             </div>
-                            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                            <div
+                              className={`grid gap-2.5 ${
+                                s.warehouseSplits.length === 1
+                                  ? 'grid-cols-1 max-w-md'
+                                  : s.warehouseSplits.length <= 3
+                                  ? 'grid-cols-1 sm:grid-cols-3'
+                                  : 'grid-cols-2 sm:grid-cols-5'
+                              }`}
+                            >
                               {s.warehouseSplits.map((w) => (
                                 <div
                                   key={w.code}

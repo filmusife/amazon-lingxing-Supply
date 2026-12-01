@@ -372,10 +372,24 @@ export default function SimulationTab({
       <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <div>
-            <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-2">
+            <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-2 flex-wrap">
               {replacementMode
                 ? '换新链接无缝衔接 · 180 天老退新进推演曲线'
-                : '180 天逐日库存与 5 仓错峰到仓推演曲线'}
+                : `180 天逐日库存与头程到仓推演曲线`}
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-medium border border-indigo-100">
+                当前模板：
+                {replacementMode && repResult
+                  ? `${repResult.channel.name} (${
+                      repResult.minTransit === repResult.maxTransit
+                        ? `${repResult.minTransit}天`
+                        : `${repResult.minTransit}~${repResult.maxTransit}天`
+                    })`
+                  : `${activeResult.channel.name} (${
+                      activeResult.minTransit === activeResult.maxTransit
+                        ? `${activeResult.minTransit}天`
+                        : `${activeResult.minTransit}~${activeResult.maxTransit}天`
+                    })`}
+              </span>
               {replacementMode && (
                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-violet-100 text-violet-700 font-semibold">
                   老链接停发清库 → 新链接自动接棒
@@ -1109,12 +1123,28 @@ export default function SimulationTab({
         {/* Right Panel: Normal Mode Shipments OR Replacement Mode New-Listing Shipments */}
         {replacementMode && repResult ? (
           <div className="bg-white rounded-xl border border-violet-200 shadow-xs overflow-hidden">
-            <div className="px-4 py-3 border-b border-violet-100 bg-violet-50/40 flex items-center justify-between">
+            <div className="px-4 py-2.5 border-b border-violet-100 bg-violet-50/40 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <ArrowRightLeft className="w-4 h-4 text-violet-600" />
+                <ArrowRightLeft className="w-4 h-4 text-violet-600 shrink-0" />
                 <h3 className="text-sm font-semibold text-violet-950">
-                  新链接发货排期（首批换标衔接 + 后续滚动 5 仓拆解）
+                  新链接发货排期（首批衔接 + 滚动排期）
                 </h3>
+              </div>
+              <div className="flex items-center gap-1.5 text-xs">
+                <span className="text-[11px] text-violet-700">货运模板:</span>
+                <select
+                  aria-label="切换新链接货运模板"
+                  value={repChannelId}
+                  onChange={(e) => setRepChannelId(e.target.value)}
+                  className="text-xs border border-violet-300 rounded-lg px-2 py-1 bg-white text-violet-900 font-medium focus:outline-none focus:ring-2 focus:ring-violet-500/30 cursor-pointer max-w-[200px]"
+                >
+                  <option value="">同老链接 ({activeResult.channel.name})</option>
+                  {config.channels.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
             <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
@@ -1123,56 +1153,97 @@ export default function SimulationTab({
                   老链接暂未在 180 天内售罄或无预测日销，暂无需安排新链接发货
                 </div>
               ) : (
-                repResult.newBatches.map((sh, idx) => (
-                  <div
-                    key={idx}
-                    className={`p-3 space-y-2 ${sh.isFirst ? 'bg-violet-50/40' : 'hover:bg-slate-50'}`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${
-                            sh.isFirst
-                              ? 'bg-violet-600 text-white'
-                              : 'bg-slate-100 text-slate-600'
-                          }`}
-                        >
-                          {sh.label}
-                        </span>
-                        <span className="text-xs font-bold text-slate-900">发货日 {sh.shipDate}</span>
-                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">
-                          {sh.qty.toLocaleString()} 件 ({sh.boxes}箱)
+                repResult.newBatches.map((sh, idx) => {
+                  const whGridClass =
+                    sh.warehouseSplits.length === 1
+                      ? 'grid-cols-1'
+                      : sh.warehouseSplits.length <= 3
+                      ? 'grid-cols-3'
+                      : 'grid-cols-5';
+                  return (
+                    <div
+                      key={idx}
+                      className={`p-3 space-y-2 ${sh.isFirst ? 'bg-violet-50/40' : 'hover:bg-slate-50'}`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${
+                              sh.isFirst
+                                ? 'bg-violet-600 text-white'
+                                : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {sh.label}
+                          </span>
+                          <span className="text-xs font-bold text-slate-900">发货日 {sh.shipDate}</span>
+                          <span className="text-[11px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">
+                            {sh.qty.toLocaleString()} 件 ({sh.boxes}箱)
+                          </span>
+                        </div>
+                        <span className="text-[11px] text-slate-500">
+                          到仓峰值 {sh.peakDosAfter}天 / 尾仓后 {sh.postDosAfter}天
                         </span>
                       </div>
-                      <span className="text-[11px] text-slate-500">
-                        到仓峰值 {sh.peakDosAfter}天 / 尾仓后 {sh.postDosAfter}天
-                      </span>
+                      <div className={`grid ${whGridClass} gap-1.5`}>
+                        {sh.warehouseSplits.map((w) => (
+                          <div
+                            key={w.code}
+                            className="rounded border border-violet-100 bg-white px-2.5 py-1.5 text-[10px] flex items-center justify-between gap-2"
+                          >
+                            {sh.warehouseSplits.length === 1 ? (
+                              <>
+                                <span className="font-semibold text-slate-700">{w.name} (100%单仓直入)</span>
+                                <span className="text-violet-700 font-bold text-xs">{w.qty.toLocaleString()} 件</span>
+                                <span className="text-emerald-700 font-medium">预计上架 {w.etaDate} ({w.transitDays}天)</span>
+                              </>
+                            ) : (
+                              <div className="w-full">
+                                <div className="font-semibold text-slate-700 truncate">{w.name.split(' ')[0]}</div>
+                                <div className="text-violet-700 font-bold">{w.qty} 件</div>
+                                <div className="text-slate-400">{w.etaDate.slice(5)} ({w.transitDays}d)</div>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
                     </div>
-                    <div className="grid grid-cols-5 gap-1.5">
-                      {sh.warehouseSplits.map((w) => (
-                        <div
-                          key={w.code}
-                          className="rounded border border-violet-100 bg-white px-2 py-1 text-[10px]"
-                        >
-                          <div className="font-semibold text-slate-700 truncate">{w.name.split(' ')[0]}</div>
-                          <div className="text-violet-700 font-bold">{w.qty} 件</div>
-                          <div className="text-slate-400">{w.etaDate.slice(5)} ({w.transitDays}d)</div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
         ) : (
           <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
+            <div className="px-4 py-2.5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <Ship className="w-4 h-4 text-indigo-600" />
+                <Ship className="w-4 h-4 text-indigo-600 shrink-0" />
                 <h3 className="text-sm font-semibold text-slate-800">
-                  本品未来 180 天建议海运发货排期（5仓错峰拆解）
+                  本品未来 180 天建议海运发货排期
                 </h3>
+              </div>
+              <div className="flex items-center gap-1.5 text-xs">
+                <span className="text-[11px] text-slate-500">货运模板:</span>
+                <select
+                  aria-label="切换本品货运模板"
+                  value={ov.channelId || ''}
+                  onChange={(e) =>
+                    onUpdateMskuOverride(activeResult.msku, {
+                      channelId: e.target.value || undefined,
+                    })
+                  }
+                  className="text-xs border border-indigo-200 rounded-lg px-2 py-1 bg-indigo-50/50 text-indigo-800 font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500/30 cursor-pointer max-w-[215px]"
+                  title="切换不同货运模板（5仓/单仓/快船/空派），上方180天曲线与下方发货排期同步实时重算"
+                >
+                  <option value="">
+                    全局默认 ({config.channels.find((c) => c.id === g.defaultChannelId)?.name})
+                  </option>
+                  {config.channels.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
             <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
@@ -1182,35 +1253,53 @@ export default function SimulationTab({
                   未来 180 天现有架上与在途库存充足，暂无需新增发货
                 </div>
               ) : (
-                activeResult.plannedShipments.map((sh) => (
-                  <div key={sh.batchKey} className="p-3 space-y-2 hover:bg-slate-50">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <Calendar className="w-3.5 h-3.5 text-indigo-600" />
-                        <span className="text-xs font-bold text-slate-900">发货日 {sh.shipDate}</span>
-                        <span className="text-[11px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">
-                          {sh.qty.toLocaleString()} 件 ({sh.boxes}箱)
-                        </span>
+                activeResult.plannedShipments.map((sh) => {
+                  const whGridClass =
+                    sh.warehouseSplits.length === 1
+                      ? 'grid-cols-1'
+                      : sh.warehouseSplits.length <= 3
+                      ? 'grid-cols-3'
+                      : 'grid-cols-5';
+                  return (
+                    <div key={sh.batchKey} className="p-3 space-y-2 hover:bg-slate-50">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Calendar className="w-3.5 h-3.5 text-indigo-600" />
+                          <span className="text-xs font-bold text-slate-900">发货日 {sh.shipDate}</span>
+                          <span className="text-[11px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">
+                            {sh.qty.toLocaleString()} 件 ({sh.boxes}箱)
+                          </span>
+                        </div>
                         <span className="text-[11px] text-slate-500">
                           到仓峰值 {sh.peakDosAfter}天 / 尾仓后 {sh.postDosAfter}天
                         </span>
                       </div>
+                      <div className="text-[11px] text-slate-500">{sh.advisory}</div>
+                      <div className={`grid ${whGridClass} gap-1.5`}>
+                        {sh.warehouseSplits.map((w) => (
+                          <div
+                            key={w.code}
+                            className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[10px] flex items-center justify-between gap-2"
+                          >
+                            {sh.warehouseSplits.length === 1 ? (
+                              <>
+                                <span className="font-semibold text-slate-700">{w.name} (100%单仓直入)</span>
+                                <span className="text-indigo-700 font-bold text-xs">{w.qty.toLocaleString()} 件</span>
+                                <span className="text-emerald-700 font-medium">预计上架 {w.etaDate} ({w.transitDays}天)</span>
+                              </>
+                            ) : (
+                              <div className="w-full">
+                                <div className="font-semibold text-slate-700 truncate">{w.name.split(' ')[0]}</div>
+                                <div className="text-indigo-700 font-bold">{w.qty} 件</div>
+                                <div className="text-slate-400">{w.etaDate.slice(5)} ({w.transitDays}d)</div>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-slate-500">{sh.advisory}</div>
-                    <div className="grid grid-cols-5 gap-1.5">
-                      {sh.warehouseSplits.map((w) => (
-                        <div
-                          key={w.code}
-                          className="rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[10px]"
-                        >
-                          <div className="font-semibold text-slate-700 truncate">{w.name.split(' ')[0]}</div>
-                          <div className="text-indigo-700 font-bold">{w.qty} 件</div>
-                          <div className="text-slate-400">{w.etaDate.slice(5)} ({w.transitDays}d)</div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>

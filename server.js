@@ -307,14 +307,34 @@ const server = http.createServer(async (req, res) => {
       if (!fs.existsSync(CONFIG_PATH)) {
         return sendJson(res, 404, { error: 'Config not found' });
       }
-      const raw = fs.readFileSync(CONFIG_PATH, 'utf-8');
-      res.writeHead(200, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Access-Control-Allow-Origin': '*',
-        'Cache-Control': 'no-store',
-      });
-      res.end(raw);
-      return;
+      const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
+      // Non-destructive migration: ensure newly introduced default templates (e.g. ocean_single_wh) exist
+      let migrated = false;
+      if (Array.isArray(cfg.channels) && !cfg.channels.some((c) => c.id === 'ocean_single_wh')) {
+        const singleWhTemplate = {
+          id: 'ocean_single_wh',
+          name: '单仓直发·海运锁仓模板',
+          description: '单仓合仓/美西锁仓直发（100%集中入单仓，可自由修改头程+上架天数）',
+          warehouses: [
+            { code: 'SINGLE', name: '单仓直达 (合仓/锁仓)', ratio: 1.0, transitDays: 32 },
+          ],
+        };
+        const airIdx = cfg.channels.findIndex((c) => c.id === 'air_express');
+        if (airIdx >= 0) {
+          cfg.channels.splice(airIdx, 0, singleWhTemplate);
+        } else {
+          cfg.channels.push(singleWhTemplate);
+        }
+        migrated = true;
+      }
+      if (!cfg.syncedDealOverrides) {
+        cfg.syncedDealOverrides = {};
+        migrated = true;
+      }
+      if (migrated) {
+        atomicWriteJson(CONFIG_PATH, cfg);
+      }
+      return sendJson(res, 200, cfg);
     }
 
     if (pathname === '/api/config' && req.method === 'PUT') {

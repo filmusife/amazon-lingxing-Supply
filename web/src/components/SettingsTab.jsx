@@ -432,12 +432,14 @@ export default function SettingsTab({
         </div>
       </div>
 
-      {/* Section 3: 5-Warehouse Staggered Ocean Channel Templates */}
+      {/* Section 3: Staggered 5-Warehouse, Single-Warehouse & Air Channel Templates */}
       <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
           <div className="flex items-center gap-2">
             <Ship className="w-4 h-4 text-indigo-600" />
-            <h3 className="text-sm font-bold text-slate-900">5 仓错峰到仓头程渠道模板（配比 & 头程+上架天数）</h3>
+            <h3 className="text-sm font-bold text-slate-900">
+              货运头程渠道模板（5仓错峰 / 单仓锁仓 / 空派 · 配比与头程上架天数均可自定义）
+            </h3>
           </div>
           <div className="flex items-center gap-2 text-xs">
             <span className="text-slate-500">全局默认渠道:</span>
@@ -455,7 +457,7 @@ export default function SettingsTab({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {config.channels.map((ch) => {
             const ratioSum = Math.round(ch.warehouses.reduce((s, w) => s + w.ratio * 100, 0));
             return (
