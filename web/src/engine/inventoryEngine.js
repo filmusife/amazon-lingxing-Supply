@@ -749,17 +749,26 @@ export function runInventoryEngine(snapshot, config) {
 
     const totalPoPipeline = poOpenMatched + extraPoQty + planQty;
 
-    // Annotate each planned shipment with domestic/ready-pool stock coverage
-    let runningSupply = totalReadyPool;
+    // Annotate each planned shipment with exact FIFO supply-source allocation:
+    // Priority 1: 本地仓现货 -> Priority 2: 海外仓/AWD(若勾选) -> Priority 3: 当前在制PO(含待审批计划) -> Priority 4: 需新下采购计划
+    let remLocal = localReady;
+    let remOversea = overseaReady + awdReady;
+    let remPoArrived = 0;
+    let remPoTotal = totalPoPipeline;
     let lastPoDayApplied = -1;
+    let runningSupply = totalReadyPool;
     let firstShortageDay = null;
     let totalShipDemandInPoHorizon = 0;
     const poHorizonEndDay = factoryLeadDays + purchaseCoverDays;
 
     for (const sh of linkedShipments) {
-      // Add PO deliveries arriving up to sh.shipDay
+      // Add PO deliveries expected to arrive on or before sh.shipDay
       for (let d = lastPoDayApplied + 1; d <= Math.min(sh.shipDay, poArrivalByDay.length - 1); d++) {
-        runningSupply += poArrivalByDay[d];
+        const arr = poArrivalByDay[d];
+        if (arr > 0) {
+          runningSupply += arr;
+          remPoArrived += arr;
+        }
       }
       lastPoDayApplied = Math.max(lastPoDayApplied, sh.shipDay);
 
@@ -775,11 +784,42 @@ export function runInventoryEngine(snapshot, config) {
         totalShipDemandInPoHorizon += sh.qty;
       }
 
-      // Attach coverage info directly to shipment record
+      // FIFO allocation breakdown (exact sum === sh.qty)
+      let need = sh.qty;
+      const fromLocal = Math.min(need, Math.max(0, remLocal));
+      remLocal -= fromLocal;
+      need -= fromLocal;
+
+      const fromOversea = Math.min(need, Math.max(0, remOversea));
+      remOversea -= fromOversea;
+      need -= fromOversea;
+
+      // Consume existing in-production POs (tracking how much has arrived by shipDay vs still in-transit)
+      const fromPoArrived = Math.min(need, Math.max(0, remPoArrived));
+      remPoArrived -= fromPoArrived;
+      remPoTotal = Math.max(0, remPoTotal - fromPoArrived);
+      need -= fromPoArrived;
+
+      const fromPoNotYetArrived = Math.min(need, Math.max(0, remPoTotal));
+      remPoTotal -= fromPoNotYetArrived;
+      need -= fromPoNotYetArrived;
+
+      const fromPo = fromPoArrived + fromPoNotYetArrived;
+      const fromNewOrder = Math.max(0, need);
+
+      // Attach coverage & FIFO source split directly to shipment record
       sh.localReadyNow = localReady;
       sh.overseaAndAwdNow = overseaReady + awdReady;
       sh.poPipeline = totalPoPipeline;
       sh.supplyBeforeShip = Math.round(stockBeforeShip);
+      sh.sourceSplit = {
+        fromLocal,
+        fromOversea,
+        fromPo,
+        fromPoArrived,
+        fromPoNotYetArrived,
+        fromNewOrder,
+      };
       sh.supplyStatus = canCover
         ? stockBeforeShip >= localReady && localReady >= sh.qty
           ? '国内现货充足'
@@ -1234,15 +1274,39 @@ export function simulateListingReplacement(mskuResult, config, options = {}) {
     runNew = Math.max(0, runNew - newDemandToday);
   }
 
-  // Step 5: Check domestic / PO supply coverage for new listing's first batch (can re-label FNSKU!)
+  // Step 5: Check domestic / PO supply coverage & FIFO source split across newBatches (can re-label FNSKU!)
   const firstBatch = newBatches[0] || null;
   const firstBatchQty = firstBatch?.qty || 0;
   const localReady = (mskuObj.inventory.local_valid || 0) + (mskuObj.inventory.local_qc || 0);
+  const overseaReady =
+    (g.includeOverseaInShippable ? mskuObj.inventory.oversea_valid || 0 : 0) +
+    (g.includeAwdInShippable ? mskuObj.inventory.awd_valid || 0 : 0);
   const poInTransit = mskuObj.inventory.purchase_in_transit || 0;
+  const poPlanQty = mskuObj.inventory.purchase_plan || 0;
+  const totalPoPool = poInTransit + poPlanQty;
+
+  let repRemLocal = localReady;
+  let repRemOversea = overseaReady;
+  let repRemPo = totalPoPool;
+  for (const nb of newBatches) {
+    let need = nb.qty;
+    const fromLocal = Math.min(need, Math.max(0, repRemLocal));
+    repRemLocal -= fromLocal;
+    need -= fromLocal;
+    const fromOversea = Math.min(need, Math.max(0, repRemOversea));
+    repRemOversea -= fromOversea;
+    need -= fromOversea;
+    const fromPo = Math.min(need, Math.max(0, repRemPo));
+    repRemPo -= fromPo;
+    need -= fromPo;
+    const fromNewOrder = Math.max(0, need);
+    nb.sourceSplit = { fromLocal, fromOversea, fromPo, fromNewOrder };
+  }
+
   const canUseLocalRelabel = firstBatchQty > 0 && localReady >= firstBatchQty;
-  const canUseLocalPlusPo = firstBatchQty > 0 && localReady + poInTransit >= firstBatchQty;
+  const canUseLocalPlusPo = firstBatchQty > 0 && localReady + totalPoPool >= firstBatchQty;
   const needNewPoQty =
-    firstBatchQty > 0 ? roundUpToBox(Math.max(0, firstBatchQty - localReady - poInTransit), boxPcs) : 0;
+    firstBatchQty > 0 ? roundUpToBox(Math.max(0, firstBatchQty - localReady - totalPoPool), boxPcs) : 0;
 
   let statusLevel = 'ready'; // 'ready' | 'urgent' | 'gap' | 'no_sellout'
   let statusSummary = '';

@@ -186,6 +186,74 @@ export default function SimulationTab({
   const safeDayIdx = Math.max(0, Math.min(series.length - 1, activeDayIdx));
   const inspected = series[safeDayIdx] || null;
 
+  // Dynamic arrival label synced with whichever freight channel template is currently active
+  const activeChannel = replacementMode && repResult ? repResult.channel : activeResult.channel;
+  const activeWhs = activeChannel?.warehouses || [];
+  const activeWhCount = activeWhs.length;
+  const activeMinT = replacementMode && repResult ? repResult.minTransit : activeResult.minTransit;
+  const activeMaxT = replacementMode && repResult ? repResult.maxTransit : activeResult.maxTransit;
+  const dynamicArrivalLabel =
+    activeWhCount === 1
+      ? `单仓直发到仓 (${activeMinT}天)`
+      : activeChannel?.id === 'air_express'
+      ? `空派直发${activeWhCount}仓到仓 (${activeMinT}~${activeMaxT}天)`
+      : activeChannel?.id === 'ocean_fast_5wh'
+      ? `美森快船${activeWhCount}仓到仓 (${activeMinT}~${activeMaxT}天)`
+      : `${(activeChannel?.name || '海运').split('·')[0]}${activeWhCount}仓错峰到仓 (${activeMinT}~${activeMaxT}天)`;
+
+  const localReadyQty =
+    (activeResult.raw.inventory.local_valid || 0) + (activeResult.raw.inventory.local_qc || 0);
+  const poInTransitQty = activeResult.raw.inventory.purchase_in_transit || 0;
+  const poPlanQty = activeResult.raw.inventory.purchase_plan || 0;
+  const overseaAndAwdQty =
+    (activeResult.raw.inventory.oversea_valid || 0) + (activeResult.raw.inventory.awd_valid || 0);
+  const openPoCount = (activeResult.raw.open_purchase_orders || []).length;
+
+  const renderSourceSplitTags = (split) => {
+    if (!split) return null;
+    return (
+      <span className="inline-flex flex-wrap items-center gap-1">
+        {split.fromLocal > 0 && (
+          <span
+            className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-semibold"
+            title="优先消耗当前国内本地仓现货"
+          >
+            本地仓 {split.fromLocal.toLocaleString()}
+          </span>
+        )}
+        {split.fromOversea > 0 && (
+          <span
+            className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 text-[10px] font-semibold"
+            title="使用现有海外仓 / AWD 可用库存"
+          >
+            海外仓 {split.fromOversea.toLocaleString()}
+          </span>
+        )}
+        {split.fromPo > 0 && (
+          <span
+            className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-semibold"
+            title={
+              split.fromPoNotYetArrived > 0
+                ? `消耗当前工厂在制采购单（其中 ${split.fromPoNotYetArrived.toLocaleString()} 件预计晚于本批发货日到货，请留意交期）`
+                : '消耗当前工厂在制采购单（预计发运前可到货）'
+            }
+          >
+            目前在制 {split.fromPo.toLocaleString()}
+            {split.fromPoNotYetArrived > 0 ? '·待到' : ''}
+          </span>
+        )}
+        {split.fromNewOrder > 0 && (
+          <span
+            className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 text-[10px] font-semibold"
+            title="本地仓与在制PO已耗尽，本部分需新下工厂采购计划"
+          >
+            新下计划 {split.fromNewOrder.toLocaleString()}
+          </span>
+        )}
+      </span>
+    );
+  };
+
   const handleStepDay = (delta) => {
     setActiveDayIdx((cur) => Math.max(0, Math.min(series.length - 1, cur + delta)));
     setIsPinned(true);
@@ -296,7 +364,7 @@ export default function SimulationTab({
           </div>
           <div className="h-4 w-px bg-slate-300" />
           <div className="flex items-center gap-1.5">
-            <span className="text-slate-500">5仓渠道:</span>
+            <span className="text-slate-500">渠道:</span>
             <select
               value={ov.channelId || ''}
               onChange={(e) =>
@@ -315,8 +383,8 @@ export default function SimulationTab({
         </div>
       </div>
 
-      {/* KPI Strip for Selected MSKU */}
-      <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
+      {/* KPI Strip for Selected MSKU (7 Cards including Domestic Warehouse & In-Production PO) */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-3">
         <div className="bg-white rounded-xl border border-slate-200 p-3">
           <div className="text-[11px] text-slate-500">当前架上库存</div>
           <div className="text-lg font-bold text-slate-900 mt-0.5">
@@ -339,7 +407,25 @@ export default function SimulationTab({
             {activeResult.raw.inventory.fba_inbound_total.toLocaleString()}
           </div>
           <div className="text-[11px] text-slate-400">
-            {activeResult.raw.in_transit_shipments.length} 票货件错峰到仓
+            {activeResult.raw.in_transit_shipments.length} 票货件到仓
+          </div>
+        </div>
+
+        <div className="bg-white rounded-xl border border-amber-200/90 p-3">
+          <div className="text-[11px] text-slate-600 font-medium">本地仓现货 / 采购在制</div>
+          <div className="text-base font-bold mt-0.5 flex items-baseline gap-1.5 flex-wrap tabular-nums">
+            <span className="text-emerald-700" title="国内本地仓可用现货（含待检）">
+              仓 {localReadyQty.toLocaleString()}
+            </span>
+            <span className="text-slate-300 font-normal">/</span>
+            <span className="text-amber-700" title="工厂在制采购单待到货量">
+              制 {poInTransitQty.toLocaleString()}
+            </span>
+          </div>
+          <div className="text-[11px] text-slate-400 truncate">
+            {openPoCount > 0 ? `在制 ${openPoCount} 单` : '无在制PO'}
+            {poPlanQty > 0 ? ` · 计划 ${poPlanQty}` : ''}
+            {overseaAndAwdQty > 0 ? ` · 海外 ${overseaAndAwdQty}` : ''}
           </div>
         </div>
 
@@ -363,7 +449,7 @@ export default function SimulationTab({
           <div className="text-[11px] text-emerald-700">按计划后良性率</div>
           <div className="text-lg font-bold text-emerald-700 mt-0.5">{activeResult.dosInBandRate}%</div>
           <div className="text-[11px] text-slate-500">
-            180天内排期 {activeResult.plannedShipments.length} 批海运
+            180天内排期 {activeResult.plannedShipments.length} 批
           </div>
         </div>
       </div>
@@ -398,8 +484,8 @@ export default function SimulationTab({
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
               {replacementMode
-                ? `老链接不再补货，售罄前由新链接按 5 仓错峰提前接棒并稳定在 ${g.targetDosMin}–${g.targetDosMax} 天绿色安全带`
-                : `绿色安全带为目标架上 ${g.targetDosMin}–${g.targetDosMax} 天；蓝色柱为已有在途货件到仓，靛蓝柱为建议新发货的 5 仓错峰到仓；粉色底色为大促/秒杀活动区间`}
+                ? `老链接不再补货，售罄前由新链接按「${dynamicArrivalLabel}」提前接棒并稳定在 ${g.targetDosMin}–${g.targetDosMax} 天绿色安全带`
+                : `绿色安全带为目标架上 ${g.targetDosMin}–${g.targetDosMax} 天；蓝色柱为已有在途货件到仓，靛蓝柱为「新计划${dynamicArrivalLabel}」；粉色底色为大促/秒杀活动区间`}
             </p>
           </div>
 
@@ -893,7 +979,7 @@ export default function SimulationTab({
                   <span className="w-4 h-0.5 border-t-2 border-dashed border-rose-500 inline-block" /> 老链接停发清库曲线
                 </span>
                 <span className="flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-xs bg-violet-600 inline-block" /> 新链接5仓错峰到仓
+                  <span className="w-2.5 h-2.5 rounded-xs bg-violet-600 inline-block" /> 新链接{dynamicArrivalLabel}
                 </span>
                 <span className="flex items-center gap-1.5">
                   <span className="w-2.5 h-2.5 rounded-xs bg-sky-500 inline-block" /> 老链接已有在途
@@ -911,7 +997,7 @@ export default function SimulationTab({
                   <span className="w-2.5 h-2.5 rounded-xs bg-sky-500 inline-block" /> 领星已有在途到仓
                 </span>
                 <span className="flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-xs bg-indigo-500 inline-block" /> 新计划5仓错峰到仓
+                  <span className="w-2.5 h-2.5 rounded-xs bg-indigo-500 inline-block" /> 新计划{dynamicArrivalLabel}
                 </span>
                 <span className="flex items-center gap-1.5">
                   <span className="w-3 h-2.5 bg-pink-100 border border-pink-200 inline-block" /> 秒杀/大促活动日
@@ -1147,6 +1233,14 @@ export default function SimulationTab({
                 </select>
               </div>
             </div>
+            <div className="px-4 py-1.5 bg-violet-50/20 border-b border-slate-100 flex flex-wrap items-center gap-2 text-[10px] text-slate-500">
+              <span>货源扣减顺序：</span>
+              <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">① 本地仓现货</span>
+              <span>→</span>
+              <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-medium">② 目前在制PO</span>
+              <span>→</span>
+              <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-medium">③ 新下采购计划</span>
+            </div>
             <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
               {repResult.newBatches.length === 0 ? (
                 <div className="p-6 text-center text-xs text-slate-500">
@@ -1166,7 +1260,7 @@ export default function SimulationTab({
                       className={`p-3 space-y-2 ${sh.isFirst ? 'bg-violet-50/40' : 'hover:bg-slate-50'}`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span
                             className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${
                               sh.isFirst
@@ -1180,6 +1274,7 @@ export default function SimulationTab({
                           <span className="text-[11px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">
                             {sh.qty.toLocaleString()} 件 ({sh.boxes}箱)
                           </span>
+                          {renderSourceSplitTags(sh.sourceSplit)}
                         </div>
                         <span className="text-[11px] text-slate-500">
                           到仓峰值 {sh.peakDosAfter}天 / 尾仓后 {sh.postDosAfter}天
@@ -1246,6 +1341,14 @@ export default function SimulationTab({
                 </select>
               </div>
             </div>
+            <div className="px-4 py-1.5 bg-slate-50/80 border-b border-slate-100 flex flex-wrap items-center gap-2 text-[10px] text-slate-500">
+              <span>货源扣减顺序：</span>
+              <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">① 本地仓现货</span>
+              <span>→</span>
+              <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-medium">② 目前在制PO</span>
+              <span>→</span>
+              <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-medium">③ 新下采购计划</span>
+            </div>
             <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
               {activeResult.plannedShipments.length === 0 ? (
                 <div className="p-6 text-center text-xs text-emerald-600 flex items-center justify-center gap-1.5">
@@ -1263,12 +1366,13 @@ export default function SimulationTab({
                   return (
                     <div key={sh.batchKey} className="p-3 space-y-2 hover:bg-slate-50">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <Calendar className="w-3.5 h-3.5 text-indigo-600" />
                           <span className="text-xs font-bold text-slate-900">发货日 {sh.shipDate}</span>
                           <span className="text-[11px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">
                             {sh.qty.toLocaleString()} 件 ({sh.boxes}箱)
                           </span>
+                          {renderSourceSplitTags(sh.sourceSplit)}
                         </div>
                         <span className="text-[11px] text-slate-500">
                           到仓峰值 {sh.peakDosAfter}天 / 尾仓后 {sh.postDosAfter}天
