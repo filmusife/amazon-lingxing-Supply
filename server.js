@@ -2,6 +2,12 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { MARKETPLACES, getMarketplace, fetchPrincipalsLive, syncPrincipalSnapshot } = require('./lib/lingxingSync');
+const {
+  DEFAULT_AI_CONFIG,
+  testAiConnection,
+  generateOffsiteCopy,
+  AiCopywriterError,
+} = require('./lib/aiCopywriter');
 
 const PORT = Number(process.env.PORT || 3880);
 const ROOT_DIR = __dirname;
@@ -94,6 +100,30 @@ function atomicWriteJson(filePath, obj) {
   const tmp = filePath + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf-8');
   fs.renameSync(tmp, filePath);
+}
+
+function loadSavedAiConfig() {
+  if (!fs.existsSync(CONFIG_PATH)) return { ...DEFAULT_AI_CONFIG };
+  try {
+    const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
+    if (cfg && cfg.aiConfig && typeof cfg.aiConfig === 'object' && !Array.isArray(cfg.aiConfig)) {
+      return { ...DEFAULT_AI_CONFIG, ...cfg.aiConfig };
+    }
+  } catch {}
+  return { ...DEFAULT_AI_CONFIG };
+}
+
+function extractAiConfigInput(body) {
+  if (!body || typeof body !== 'object') return {};
+  const base = body.aiConfig && typeof body.aiConfig === 'object' && !Array.isArray(body.aiConfig)
+    ? { ...body.aiConfig }
+    : {};
+  for (const field of ['provider', 'baseUrl', 'apiKey', 'model', 'temperature', 'defaultTargetSite']) {
+    if (Object.prototype.hasOwnProperty.call(body, field) && body[field] !== undefined) {
+      base[field] = body[field];
+    }
+  }
+  return base;
 }
 
 function listCachedSnapshotKeys() {
@@ -331,10 +361,77 @@ const server = http.createServer(async (req, res) => {
         cfg.syncedDealOverrides = {};
         migrated = true;
       }
+      if (!cfg.aiConfig || typeof cfg.aiConfig !== 'object' || Array.isArray(cfg.aiConfig)) {
+        cfg.aiConfig = { ...DEFAULT_AI_CONFIG };
+        migrated = true;
+      } else {
+        for (const [k, v] of Object.entries(DEFAULT_AI_CONFIG)) {
+          if (cfg.aiConfig[k] === undefined) {
+            cfg.aiConfig[k] = v;
+            migrated = true;
+          }
+        }
+      }
       if (migrated) {
         atomicWriteJson(CONFIG_PATH, cfg);
       }
       return sendJson(res, 200, cfg);
+    }
+
+    if (pathname === '/api/ai/test' && req.method === 'POST') {
+      const bodyStr = await readRequestBody(req);
+      let body = {};
+      if (bodyStr && bodyStr.trim()) {
+        try {
+          body = JSON.parse(bodyStr);
+        } catch {
+          return sendJson(res, 400, { ok: false, error: '请求体 JSON 格式无效' });
+        }
+      }
+      try {
+        const savedAiConfig = loadSavedAiConfig();
+        const inputAiConfig = extractAiConfigInput(body);
+        const result = await testAiConnection(inputAiConfig, savedAiConfig);
+        return sendJson(res, 200, result);
+      } catch (err) {
+        const status = err instanceof AiCopywriterError ? err.statusCode : 502;
+        return sendJson(res, status, {
+          ok: false,
+          error: err.message || 'AI 连接测试失败',
+        });
+      }
+    }
+
+    if (pathname === '/api/ai/generate-copy' && req.method === 'POST') {
+      const bodyStr = await readRequestBody(req);
+      let body = {};
+      if (bodyStr && bodyStr.trim()) {
+        try {
+          body = JSON.parse(bodyStr);
+        } catch {
+          return sendJson(res, 400, { ok: false, error: '请求体 JSON 格式无效' });
+        }
+      }
+      try {
+        const savedAiConfig = loadSavedAiConfig();
+        const inputAiConfig = extractAiConfigInput(body);
+        const result = await generateOffsiteCopy(
+          {
+            aiConfig: inputAiConfig,
+            copyType: body.copyType,
+            promotion: body.promotion,
+            mskuContext: body.mskuContext,
+          },
+          savedAiConfig
+        );
+        return sendJson(res, 200, result);
+      } catch (err) {
+        const status = err instanceof AiCopywriterError ? err.statusCode : 502;
+        return sendJson(res, status, {
+          ok: false,
+          error: err.message || 'AI 站外营销话术生成失败',
+        });
+      }
     }
 
     if (pathname === '/api/config' && req.method === 'PUT') {

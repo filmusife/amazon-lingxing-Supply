@@ -12,8 +12,9 @@
    - 支持行内覆写预期日销、单品切换 5 仓物流渠道、修改箱规、暂停清仓品补货，以及抬头行与首列双冻结。
 3. **180 天逐日库存推演曲线 + 换新链接推演**
    - 对比「不发新货自然消耗」与「按建议发货后」的 180 天曲线，严格将稳态架上 DOS 控幅在「下限～上限」绿色安全带中间；排期卡片右侧支持**一键切换不同货运模板（5仓普船 / 美森快船 / 单仓锁仓 / 空派直发）**并实时联动更新上方曲线与到仓柱状图。
-   - 下方**单日库存与到仓明细卡永久常驻**，支持点击曲线锁定单日、前/后一天微调与一键复制明细，鼠标移开不会消失。
+   - 下方**单日库存与到仓明细卡永久常驻**（固定双行防抖动高度，鼠标滑动 180 天绝不跳动），支持点击曲线锁定单日、前/后一天微调与一键复制明细，鼠标移开不会消失。
    - 内置 **「换新链接推演」** 模式：针对老链接停发清库、新链接接棒场景，自动测算老链接清完日、新链接最晚工厂下单日、首批换标海运发货日与各仓拆解。
+   - 底部集成 **AI 站外营销话术生成**（适配 ClickDeal 等欧美折扣站），自动带入当前 MSKU 参数与在跑 Deal，一键生成日常/Deal 英文营销话术。
 4. **5 仓海运发货计划表（按 MSKU）**
    - 按 7/14/21/30 天节奏合并海运批次、按箱规向上取整、展开查看 5 仓错峰分货量与预计上架日，校核国内现货/在制供给，支持手工微调草稿与 Excel CSV 一键导出。
 5. **工厂采购下单计划表（按本地 SKU 聚合）**
@@ -75,22 +76,74 @@ cd amazon-lingxing-Supply
 
 ---
 
+## AI 站外营销话术生成（适配 ClickDeal 等站外推广）
+
+在 **「180 天逐日推演」** 页面底部新增 **AI 站外营销话术生成** 卡片，帮助运营结合实时库存水位与促销排期快速产出高转化英文站外帖：
+
+- **双协议 AI 模型接入**：支持自由切换 **OpenAI 兼容规范**（官方 OpenAI、DeepSeek、OneAPI/NewAPI、硅基流动等中转站，自动适配基础地址）与 **Google Gemini REST 规范**（官方 `generativelanguage.googleapis.com` 及代理），支持自定义 Base URL、Model 与一键 **「测试连接」**。
+- **实时绑定当前 MSKU 上下文**：自动带入选中 MSKU 的 ASIN、亚马逊商品链接、站点与当前售价、架上库存/DOS、健康状态，以及领星同步的进行中 Deal 秒杀日期，无需手动反复复制基础参数。
+- **双模式英文站外话术**：
+  - **日常营销话术**：自然地道的英文社区/社交种草推广文案，适合 ClickDeal、Facebook 群组或论坛日常引流。
+  - **Deal 营销话术**：专为 **ClickDeal / Slickdeals / Facebook 欧美折扣群** 优化的促销发帖格式，自动突出原价与折后价、折扣力度（% OFF）、Promo Code / Coupon、核心卖点与截止日期，支持一键复制与历史版本切换。
+- **密钥仅存本地**：所有 AI 接口地址与 API Key 均保存在本地 `data/user_config.json`（已列入 `.gitignore`），绝不会上传至 Git 仓库；`config.example.json` 仅包含空密钥默认模板。
+
+---
+
+## Git 版本管理与回滚
+
+为方便非开发背景的卖家安全体验新功能并随时回退，项目内置了可视化回滚脚本与版本标签规范：
+
+### 方式一：Windows 一键交互脚本（推荐）
+
+直接双击根目录下的 `git-rollback.bat`，界面会显示当前所在版本、最近 15 条提交记录与所有版本标签，按数字键即可完成：
+
+1. **创建安全备份快照**：自动保存当前改动并打时间戳标签（`backup-YYYYMMDD-HHMM`）。
+2. **安全回滚到指定版本**：输入任意 Commit 编号或版本标签（如 `v1.0.0-before-ai-marketing`），脚本会**先自动创建保护分支 `backup-before-rollback-YYYYMMDD-HHMM`** 确保任何内容绝不丢失，再安全切换代码并**自动重新编译前端 `web/dist`**。
+3. **恢复回到最新 `main` 主分支**：随时一键切回最新主线版本并重编前端。
+4. **查看完整提交历史与标签列表**：浏览全部历史节点与保护分支。
+
+> **本地数据零风险**：`data/`（领星数据快照、用户配置与 AI API Key）以及 `mcp.local.json` 均已被 `.gitignore` 忽略，任何回滚或切换版本操作都**不会删除或修改**您的业务数据与密钥。回滚完成后若工作台正在运行，重启 `start.bat` 即可生效。
+
+### 方式二：常用手动 Git 命令
+
+```bash
+# 查看所有版本标签与最近提交
+git tag -l
+git log --oneline --decorate -n 15
+
+# 给当前状态打一个带说明的版本标签
+git tag -a backup-manual -m "手动备份节点"
+
+# 安全回滚到指定标签或 Commit（先建保护分支，再切换并重编前端）
+git branch backup-before-rollback
+git checkout v1.0.0-before-ai-marketing
+cd web && npm run build && cd ..
+
+# 恢复回到最新 main 分支
+git checkout main
+cd web && npm run build && cd ..
+```
+
+---
+
 ## 目录结构
 
 ```text
-├── server.js                 # 零依赖 Node.js 本地服务与持久化 API（默认端口 3880）
+├── server.js                 # 零依赖 Node.js 本地服务与持久化 API（含 /api/ai/* 接口，默认端口 3880）
 ├── lib/
-│   └── lingxingSync.js       # 领星 MCP Streamable HTTP 客户端、顺序节流同步与在途对账
+│   ├── lingxingSync.js       # 领星 MCP Streamable HTTP 客户端、顺序节流同步与在途对账
+│   └── aiCopywriter.js       # 零依赖 AI 话术生成客户端（支持 OpenAI 兼容 & Google Gemini 双协议）
 ├── web/                      # React + Vite + Tailwind CSS 前端工作台
 │   └── src/
 │       ├── engine/inventoryEngine.js  # 三层预测、180天5仓错峰闭环推演与换新链接推演引擎
-│       └── components/                # 6大核心工作台页面组件
+│       └── components/                # 6大核心工作台页面组件 + AI 站外营销话术卡片
 ├── config.example.json       # 默认参数模板（首次启动自动初始化为 data/user_config.json）
 ├── mcp.local.example.json    # 领星 MCP 本地配置模板
-└── start.bat                 # Windows 一键安装/编译/启动脚本
+├── start.bat                 # Windows 一键安装/编译/启动脚本
+└── git-rollback.bat          # Windows 一键版本备份与安全回滚交互工具
 ```
 
 ## 数据隐私与安全说明
 
-- `data/` 目录（所有拉取的领星数据快照、负责人列表、用户参数与草稿）及 `mcp.local.json`、`.env` 均已加入 `.gitignore`，不会被提交至代码仓库。
+- `data/` 目录（所有拉取的领星数据快照、负责人列表、用户参数、草稿与本地保存的 `data/user_config.json` AI API Key）及 `mcp.local.json`、`.env` 均已加入 `.gitignore`，不会被提交至代码仓库，也不会被 Git 回滚操作删除。
 - 系统对领星 MCP 为**纯只读查询**，不会自动在领星 ERP 中创建或修改任何采购单或发货单。

@@ -18,13 +18,16 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import { simulateListingReplacement } from '../engine/inventoryEngine';
+import OffsiteMarketingCard from './OffsiteMarketingCard';
 
 export default function SimulationTab({
   engineResult,
+  snapshot,
   config,
   selectedMsku,
   onSelectMsku,
   onUpdateMskuOverride,
+  onChangeConfig,
 }) {
   const [metricMode, setMetricMode] = useState('dos'); // 'dos' | 'units'
   const [replacementMode, setReplacementMode] = useState(false);
@@ -1009,12 +1012,16 @@ export default function SimulationTab({
             </span>
           </div>
 
-          {/* Persistent Detail Card (Never disappears on mouse leave; selectable text + copy button + day stepping) */}
+          {/* Persistent Detail Card (Fixed 2-row zero-jump layout; never disappears on mouse leave; selectable text + copy button + day stepping) */}
           {inspected && (
-            <div className="mt-3 p-3.5 rounded-xl bg-slate-900 text-slate-100 text-xs select-text space-y-2 border border-slate-700/80">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-3">
-                  <div className="flex items-center gap-1">
+            <div
+              data-testid="inspected-day-card"
+              className="mt-3 p-3.5 rounded-xl bg-slate-900 text-slate-100 text-xs select-text space-y-2 border border-slate-700/80"
+            >
+              {/* Row 1: Fixed single-line header with date stepper, metrics, and pin/copy actions */}
+              <div className="min-h-[28px] h-[28px] flex items-center justify-between gap-3 whitespace-nowrap">
+                <div className="flex items-center gap-3 min-w-0 overflow-x-auto overflow-y-hidden whitespace-nowrap [&::-webkit-scrollbar]:h-[3px] [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:bg-slate-700 [&::-webkit-scrollbar-thumb]:rounded-full">
+                  <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
                       onClick={() => handleStepDay(-1)}
@@ -1040,26 +1047,26 @@ export default function SimulationTab({
 
                   {replacementMode ? (
                     <>
-                      <span>
+                      <span className="shrink-0 tabular-nums">
                         老链接架上: <strong className="text-rose-300">{inspected.oldShelf.toLocaleString()}件 ({inspected.oldDos}天)</strong>
                       </span>
-                      <span>
+                      <span className="shrink-0 tabular-nums">
                         新链接架上: <strong className="text-violet-300">{inspected.newShelf.toLocaleString()}件 ({inspected.newDos}天)</strong>
                       </span>
-                      <span>
+                      <span className="shrink-0 tabular-nums">
                         老+新合计: <strong className="text-emerald-300">{inspected.combinedShelf.toLocaleString()}件 ({inspected.combinedDos}天)</strong>
                       </span>
                     </>
                   ) : (
                     <>
-                      <span>
+                      <span className="shrink-0 tabular-nums">
                         预测日销: <strong className="text-amber-300">{inspected.demand}</strong> 件
                         （季节×{inspected.seasonMult}{inspected.eventMult !== 1 ? ` · 活动×${inspected.eventMult}` : ''}）
                       </span>
-                      <span>
+                      <span className="shrink-0 tabular-nums">
                         按计划架上: <strong className="text-emerald-300">{inspected.shelfWithPlan.toLocaleString()}件 ({inspected.dosWithPlan}天)</strong>
                       </span>
-                      <span>
+                      <span className="shrink-0 tabular-nums">
                         不发新货: <strong className="text-rose-300">{inspected.shelfNoAction.toLocaleString()}件 ({inspected.dosNoAction}天)</strong>
                       </span>
                     </>
@@ -1067,7 +1074,7 @@ export default function SimulationTab({
                 </div>
 
                 {/* Pin Status & One-Click Copy */}
-                <div className="flex items-center gap-2 shrink-0 select-none">
+                <div className="flex items-center gap-2 shrink-0 select-none whitespace-nowrap">
                   {isPinned ? (
                     <button
                       type="button"
@@ -1099,51 +1106,69 @@ export default function SimulationTab({
                 </div>
               </div>
 
-              {/* Arrivals & Active Events Row */}
-              {((replacementMode && inspected.newArrivalDetails?.length > 0) ||
-                (!replacementMode && (inspected.arrivalDetails?.length > 0 || inspected.events?.length > 0))) && (
-                <div className="pt-1.5 border-t border-slate-800 flex flex-wrap items-center gap-2">
-                  {replacementMode
-                    ? inspected.newArrivalDetails?.map((ad, idx) => (
+              {/* Row 2: Fixed-height Arrivals & Active Events Row (ALWAYS rendered for 0px vertical layout shift) */}
+              <div className="h-[28px] pt-1.5 border-t border-slate-800 flex items-center gap-2 overflow-x-auto overflow-y-hidden whitespace-nowrap [&::-webkit-scrollbar]:h-[3px] [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:bg-slate-700 [&::-webkit-scrollbar-thumb]:rounded-full">
+                {replacementMode ? (
+                  inspected.newArrivalDetails?.length > 0 || inspected.events?.length > 0 ? (
+                    <>
+                      {inspected.newArrivalDetails?.map((ad, idx) => (
                         <span
                           key={idx}
-                          className="px-2 py-0.5 rounded text-[11px] font-medium bg-violet-500/30 text-violet-200"
+                          className="shrink-0 px-2 py-0.5 leading-tight rounded text-[11px] font-medium bg-violet-500/30 text-violet-200"
                         >
                           {ad.type === 'new_first' ? '新链接首批' : '新链接滚动'}[{ad.region}] +{ad.qty}件 (发于 {ad.shipDate})
                         </span>
-                      ))
-                    : (
-                      <>
-                        {inspected.arrivalDetails?.map((ad, idx) => (
-                          <span
-                            key={idx}
-                            className={`px-2 py-0.5 rounded text-[11px] font-medium ${
-                              ad.type === 'existing' ? 'bg-sky-500/20 text-sky-200' : 'bg-indigo-500/30 text-indigo-200'
-                            }`}
-                          >
-                            {ad.type === 'existing'
-                              ? `在途[${ad.region} · ${ad.shipmentId || ''}]`
-                              : `计划[${ad.region} · 发于${ad.shipDate}]`}{' '}
-                            +{ad.qty}件
-                          </span>
-                        ))}
-                        {inspected.events?.map((ev, idx) => (
-                          <span
-                            key={`evtag-${idx}`}
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium ${
-                              ev.source === 'synced'
-                                ? 'bg-indigo-500/30 text-indigo-200'
-                                : 'bg-pink-500/25 text-pink-200'
-                            }`}
-                          >
-                            <Sparkles className="w-3 h-3" />
-                            {ev.name}
-                          </span>
-                        ))}
-                      </>
-                    )}
-                </div>
-              )}
+                      ))}
+                      {inspected.events?.map((ev, idx) => (
+                        <span
+                          key={`rep-evtag-${idx}`}
+                          className={`shrink-0 inline-flex items-center gap-1 px-2 py-0.5 leading-tight rounded text-[11px] font-medium ${
+                            ev.source === 'synced'
+                              ? 'bg-indigo-500/30 text-indigo-200'
+                              : 'bg-pink-500/25 text-pink-200'
+                          }`}
+                        >
+                          <Sparkles className="w-3 h-3 shrink-0" />
+                          {ev.name}
+                        </span>
+                      ))}
+                    </>
+                  ) : (
+                    <span className="text-[11px] leading-tight text-slate-500">当日无到仓计划与促销活动</span>
+                  )
+                ) : inspected.arrivalDetails?.length > 0 || inspected.events?.length > 0 ? (
+                  <>
+                    {inspected.arrivalDetails?.map((ad, idx) => (
+                      <span
+                        key={idx}
+                        className={`shrink-0 px-2 py-0.5 leading-tight rounded text-[11px] font-medium ${
+                          ad.type === 'existing' ? 'bg-sky-500/20 text-sky-200' : 'bg-indigo-500/30 text-indigo-200'
+                        }`}
+                      >
+                        {ad.type === 'existing'
+                          ? `在途[${ad.region} · ${ad.shipmentId || ''}]`
+                          : `计划[${ad.region} · 发于${ad.shipDate}]`}{' '}
+                        +{ad.qty}件
+                      </span>
+                    ))}
+                    {inspected.events?.map((ev, idx) => (
+                      <span
+                        key={`evtag-${idx}`}
+                        className={`shrink-0 inline-flex items-center gap-1 px-2 py-0.5 leading-tight rounded text-[11px] font-medium ${
+                          ev.source === 'synced'
+                            ? 'bg-indigo-500/30 text-indigo-200'
+                            : 'bg-pink-500/25 text-pink-200'
+                        }`}
+                      >
+                        <Sparkles className="w-3 h-3 shrink-0" />
+                        {ev.name}
+                      </span>
+                    ))}
+                  </>
+                ) : (
+                  <span className="text-[11px] leading-tight text-slate-500">当日无到仓计划与促销活动</span>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -1409,6 +1434,14 @@ export default function SimulationTab({
           </div>
         )}
       </div>
+
+      {/* AI Offsite Marketing Copywriting Card (ClickDeal & Deal Sites) */}
+      <OffsiteMarketingCard
+        activeResult={activeResult}
+        snapshot={snapshot}
+        config={config}
+        onChangeConfig={onChangeConfig}
+      />
     </div>
   );
 }

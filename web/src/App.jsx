@@ -714,10 +714,12 @@ export default function App() {
             {activeTab === 'simulation' && (
               <SimulationTab
                 engineResult={engineResult}
+                snapshot={snapshot}
                 config={config}
                 selectedMsku={selectedMsku}
                 onSelectMsku={setSelectedMsku}
                 onUpdateMskuOverride={handleUpdateMskuOverride}
+                onChangeConfig={persistConfig}
               />
             )}
 
