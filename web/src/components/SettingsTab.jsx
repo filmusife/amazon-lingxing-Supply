@@ -437,9 +437,14 @@ export default function SettingsTab({
         <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
           <div className="flex items-center gap-2">
             <Ship className="w-4 h-4 text-indigo-600" />
-            <h3 className="text-sm font-bold text-slate-900">
-              货运头程渠道模板（5仓错峰 / 单仓锁仓 / 空派 · 配比与头程上架天数均可自定义）
-            </h3>
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">
+                货运头程渠道模板（5仓错峰 / 单仓锁仓 / 空派 · 配比与头程上架天数均可自定义）
+              </h3>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                修改各仓头程到达天数后，将同步实时重算「未来 180 天建议发货排期」与「领星已发在途货件预计上架日」
+              </p>
+            </div>
           </div>
           <div className="flex items-center gap-2 text-xs">
             <span className="text-slate-500">全局默认渠道:</span>

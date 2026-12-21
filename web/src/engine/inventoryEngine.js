@@ -119,6 +119,222 @@ export function splitAcrossWarehouses(totalQty, shipDate, channel) {
 }
 
 /**
+ * Infer standardized US 5-warehouse region code & display label from FC code, channel, or existing region.
+ */
+export function inferShipmentRegionInfo(fcCode = '', channelName = '', existingRegion = '') {
+  const fcAndChan = `${fcCode || ''} ${channelName || ''}`.toUpperCase();
+  const fullText = `${fcAndChan} ${existingRegion || ''}`.toUpperCase();
+
+  if (
+    /(ONT|LAX|LGB|SBD|SNA|SMF|SCK|OAK|SJC|POC|FAT|PSP|LAS|PHX|GEU|GYR|TCY|MCE|VGT|RNO|PDX|SEA|BFI|MIT|美西|洛杉矶|加州|奥克兰)/.test(
+      fullText
+    )
+  ) {
+    return { code: 'WEST', region: '美西仓' };
+  }
+  if (/(DFW|FTW|HOU|SAT|AUS|DAL|ELP|DEN|SLC|ABQ|AFW|IAH|OKC|美西南|西南|达拉斯|休斯顿)/.test(fullText)) {
+    return { code: 'SOUTHWEST', region: '美西南仓' };
+  }
+  if (
+    /(ORD|MDW|IND|CMH|CVG|DTW|MSP|MKE|STL|MCI|MEM|BNA|SDF|TOL|FOE|INC|IMO|MKC|MQJ|IGQ|CLE|GRR|美中|芝加哥)/.test(
+      fullText
+    )
+  ) {
+    return { code: 'MIDWEST', region: '美中仓' };
+  }
+  if (
+    /(ATL|CLT|RDU|MCO|MIA|TPA|JAX|SAV|BHM|CHS|MGE|GSO|IGA|CAE|CHA|PBI|LAL|美南|亚特兰大|佛州|萨瓦纳)/.test(
+      fullText
+    )
+  ) {
+    return { code: 'SOUTH', region: '美南仓' };
+  }
+  if (
+    /(JFK|EWR|TEB|ABE|PHL|BWI|BOS|BDL|SWF|ACY|AVP|MDT|PIT|ORF|RIC|XPB|RDG|TTN|ALB|SYR|BUF|纽约|美东|新泽西)/.test(
+      fullText
+    )
+  ) {
+    return { code: 'EAST', region: '美东仓' };
+  }
+  return { code: 'STANDARD', region: existingRegion || '标准海运仓' };
+}
+
+function getChannelWeightedTransit(channel, fallback = 40) {
+  const whs = channel?.warehouses || [];
+  if (whs.length === 0) return fallback;
+  const ratioSum = whs.reduce((s, w) => s + (Number(w.ratio) || 0), 0) || whs.length;
+  const weighted = whs.reduce((s, w) => {
+    const r = Number(w.ratio) > 0 ? Number(w.ratio) : 1 / whs.length;
+    return s + (Number(w.transitDays) || fallback) * (r / ratioSum);
+  }, 0);
+  return Math.max(1, Math.round(weighted));
+}
+
+function findWarehouseTransitDays(channel, regionCode) {
+  const whs = channel?.warehouses || [];
+  if (whs.length === 0) return null;
+
+  // Direct code match (WEST / SOUTHWEST / MIDWEST / SOUTH / EAST)
+  const exact = whs.find((w) => String(w.code || '').toUpperCase() === regionCode);
+  if (exact && Number(exact.transitDays) > 0) {
+    return Math.max(1, Math.round(Number(exact.transitDays)));
+  }
+
+  // Fallback name match in case user/custom channel uses non-standard code
+  const nameKeywords = {
+    WEST: /美西/,
+    SOUTHWEST: /美西南|西南/,
+    MIDWEST: /美中/,
+    SOUTH: /美南/,
+    EAST: /美东/,
+  };
+  const kw = nameKeywords[regionCode];
+  if (kw) {
+    const byName = whs.find((w) => kw.test(String(w.name || '')));
+    if (byName && Number(byName.transitDays) > 0) {
+      return Math.max(1, Math.round(Number(byName.transitDays)));
+    }
+  }
+
+  // For channels with fewer regions (e.g. 3-region air_express: WEST / MIDWEST / EAST)
+  if (regionCode === 'SOUTHWEST') {
+    const w = whs.find((x) => String(x.code || '').toUpperCase() === 'WEST');
+    const m = whs.find((x) => String(x.code || '').toUpperCase() === 'MIDWEST');
+    if (w && m) return Math.round((Number(w.transitDays) + Number(m.transitDays)) / 2);
+    if (w) return Math.round(Number(w.transitDays));
+  }
+  if (regionCode === 'SOUTH') {
+    const m = whs.find((x) => String(x.code || '').toUpperCase() === 'MIDWEST');
+    const e = whs.find((x) => String(x.code || '').toUpperCase() === 'EAST');
+    if (m && e) return Math.round((Number(m.transitDays) + Number(e.transitDays)) / 2);
+    if (e) return Math.round(Number(e.transitDays));
+  }
+
+  return null;
+}
+
+/**
+ * Dynamically recompute an already-shipped LingXing in-transit shipment's expected arrival date
+ * using the user's configured warehouse transitDays in `config.channels`, keeping existing
+ * in-transit shipments consistent with the 180-day forecast parameters.
+ */
+export function resolveInTransitShipment(sh, config, baseDate, activeChannel = null) {
+  if (!sh) return sh;
+  const origEtaDate = sh.eta_date;
+  const origEtaSource = sh.eta_source;
+
+  // 1. Already-arrived FBA receiving placeholder or explicit LingXing carrier ETA: preserve as-is
+  if (
+    sh.shipment_sn === 'FBA-RECEIVING' ||
+    sh.region === '签收上架中' ||
+    sh.eta_source === '领星预计到仓'
+  ) {
+    return {
+      ...sh,
+      orig_eta_date: origEtaDate,
+      orig_eta_source: origEtaSource,
+      eta_adjusted_by_config: false,
+    };
+  }
+
+  const channels = config?.channels || [];
+  const standardOceanCh =
+    channels.find((c) => c.id === 'ocean_standard_5wh') ||
+    channels.find((c) => c.id !== 'air_express' && (c.warehouses?.length || 0) >= 3) ||
+    activeChannel ||
+    channels[0];
+  const fastOceanCh =
+    channels.find((c) => c.id === 'ocean_fast_5wh') ||
+    channels.find((c) => /(fast|快船|美森)/i.test(`${c.id} ${c.name}`));
+  const airCh =
+    channels.find((c) => c.id === 'air_express') ||
+    channels.find((c) => /(air|空派|空运)/i.test(`${c.id} ${c.name}`));
+  const activeOceanCh =
+    activeChannel && activeChannel.id !== 'air_express' && !/(air|空派|空运)/i.test(activeChannel.name || '')
+      ? activeChannel
+      : standardOceanCh;
+
+  const shipMatch = String(sh.ship_date || '').match(/^(\d{4}-\d{2}-\d{2})/);
+  const shipDay = shipMatch ? shipMatch[1] : baseDate;
+  const statusUpper = String(sh.status || '').toUpperCase();
+  const isNearShelfStatus =
+    statusUpper === 'RECEIVING' || statusUpper === 'CHECKED_IN' || statusUpper === 'DELIVERED';
+
+  // 2. Unlinked FBA inbound balance placeholder: use active ocean channel weighted transit average
+  if (sh.shipment_sn === 'FBA-INBOUND-UNLINKED' || sh.region === '多仓海运在途') {
+    const avgDays = getChannelWeightedTransit(activeOceanCh, 40);
+    let est = addDays(shipDay, avgDays);
+    let overdue = false;
+    if (diffDays(est, baseDate) < 1) {
+      est = addDays(baseDate, isNearShelfStatus ? 3 : 5);
+      overdue = true;
+    }
+    const sourceLabel = `按参数均时(${avgDays}天)推算${overdue ? '·已超期顺延' : ''}`;
+    return {
+      ...sh,
+      eta_date: est,
+      eta_source: sourceLabel,
+      orig_eta_date: origEtaDate,
+      orig_eta_source: origEtaSource,
+      applied_transit_days: avgDays,
+      matched_channel_name: activeOceanCh?.name || '',
+      eta_adjusted_by_config: est !== origEtaDate || sourceLabel !== origEtaSource,
+    };
+  }
+
+  // 3. Regular LingXing synced shipments: match shipping mode (air / fast ocean / standard ocean) + warehouse region
+  const regInfo = inferShipmentRegionInfo(sh.fc_code, sh.channel, sh.region);
+  const mText = `${sh.method || ''} ${sh.channel || ''}`;
+  const isAir = /(空|红单|快递|\bAIR\b)/i.test(mText);
+  const isFastOcean = !isAir && /(快船|美森|限时达|以星|\bZIM\b|\bEXX\b)/i.test(mText);
+
+  let matchedChannel = standardOceanCh;
+  let modePrefix = '参数';
+  if (isAir && airCh) {
+    matchedChannel = airCh;
+    modePrefix = '空派参数';
+  } else if (isFastOcean && fastOceanCh) {
+    matchedChannel = fastOceanCh;
+    modePrefix = '快船参数';
+  } else if (regInfo.code === 'STANDARD' && activeOceanCh) {
+    // Non-US or unmatched FC (e.g. UK/EU or single-warehouse template): follow active ocean template
+    matchedChannel = activeOceanCh;
+  }
+
+  let days =
+    regInfo.code !== 'STANDARD' ? findWarehouseTransitDays(matchedChannel, regInfo.code) : null;
+  if (days === null) {
+    days = getChannelWeightedTransit(matchedChannel, isAir ? 12 : isFastOcean ? 26 : 40);
+  }
+
+  let est = addDays(shipDay, days);
+  let overdue = false;
+  if (diffDays(est, baseDate) < 1) {
+    est = addDays(baseDate, isNearShelfStatus ? 3 : 5);
+    overdue = true;
+  }
+
+  const sourceLabel = `按${modePrefix}·${regInfo.region}(${days}天)推算${overdue ? '·已超期顺延' : ''}`;
+  return {
+    ...sh,
+    region: regInfo.region,
+    eta_date: est,
+    eta_source: sourceLabel,
+    orig_eta_date: origEtaDate,
+    orig_eta_source: origEtaSource,
+    applied_transit_days: days,
+    matched_channel_name: matchedChannel?.name || '',
+    eta_adjusted_by_config: est !== origEtaDate || sourceLabel !== origEtaSource,
+  };
+}
+
+export function resolveInTransitShipments(rawShipments = [], config, baseDate, activeChannel = null) {
+  return (rawShipments || [])
+    .map((sh) => resolveInTransitShipment(sh, config, baseDate, activeChannel))
+    .sort((a, b) => String(a.eta_date || '').localeCompare(String(b.eta_date || '')));
+}
+
+/**
  * Determine health status badge based on current on-shelf DOS and stockout risks.
  */
 export function classifyHealth(currentDos, next30Avg, configGlobal, firstStockoutDays) {
@@ -279,10 +495,18 @@ export function simulateMsku(mskuObj, config, baseDate, syncedDealEvents = []) {
   const tailAvg =
     dailyDemand.slice(horizon - 30, horizon).reduce((s, v) => s + v, 0) / 30 || next30Avg;
 
+  // Resolve existing in-transit FBA shipments dynamically against configured warehouse transitDays
+  const resolvedInTransitShipments = resolveInTransitShipments(
+    mskuObj.in_transit_shipments || [],
+    config,
+    baseDate,
+    channel
+  );
+
   // Map existing in-transit FBA shipments onto day indices
   const existingArrivalsByDay = new Array(totalCalcDays).fill(0);
   const existingArrivalDetails = Array.from({ length: totalCalcDays }, () => []);
-  for (const sh of mskuObj.in_transit_shipments || []) {
+  for (const sh of resolvedInTransitShipments) {
     if (!sh.qty || sh.qty <= 0) continue;
     let idx = diffDays(sh.eta_date, baseDate);
     if (idx < 0) idx = 1; // overdue shipment arrives soon
@@ -645,6 +869,7 @@ export function simulateMsku(mskuObj, config, baseDate, syncedDealEvents = []) {
     demand90dForecast,
     plannedShipments,
     nextShipment,
+    inTransitShipments: resolvedInTransitShipments,
     dosInBandRate: evalDays > 0 ? Math.round((inBandDays / evalDays) * 100) : 100,
     plannedStockoutDays,
     dailySeries,
@@ -1039,9 +1264,12 @@ export function simulateListingReplacement(mskuResult, config, options = {}) {
     extNewDemand.push(oldD * newVelocityRatio);
   }
 
-  // Map existing old-listing in-transit shipments
+  // Map existing old-listing in-transit shipments (using config-aligned arrival dates)
+  const resolvedOldInTransit =
+    mskuResult.inTransitShipments ||
+    resolveInTransitShipments(mskuObj.in_transit_shipments || [], config, baseDate, mskuResult.channel);
   const existingArrivals = new Array(extLen).fill(0);
-  for (const sh of mskuObj.in_transit_shipments || []) {
+  for (const sh of resolvedOldInTransit) {
     if (!sh.qty || sh.qty <= 0) continue;
     let idx = diffDays(sh.eta_date, baseDate);
     if (idx < 0) idx = 1;

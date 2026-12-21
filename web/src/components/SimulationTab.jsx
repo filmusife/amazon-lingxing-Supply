@@ -204,6 +204,9 @@ export default function SimulationTab({
       ? `美森快船${activeWhCount}仓到仓 (${activeMinT}~${activeMaxT}天)`
       : `${(activeChannel?.name || '海运').split('·')[0]}${activeWhCount}仓错峰到仓 (${activeMinT}~${activeMaxT}天)`;
 
+  const inTransitShipments =
+    activeResult.inTransitShipments || activeResult.raw.in_transit_shipments || [];
+
   const localReadyQty =
     (activeResult.raw.inventory.local_valid || 0) + (activeResult.raw.inventory.local_qc || 0);
   const poInTransitQty = activeResult.raw.inventory.purchase_in_transit || 0;
@@ -410,7 +413,7 @@ export default function SimulationTab({
             {activeResult.raw.inventory.fba_inbound_total.toLocaleString()}
           </div>
           <div className="text-[11px] text-slate-400">
-            {activeResult.raw.in_transit_shipments.length} 票货件到仓
+            {inTransitShipments.length} 票货件到仓
           </div>
         </div>
 
@@ -1178,18 +1181,24 @@ export default function SimulationTab({
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         {/* Existing LingXing In-Transit Shipments */}
         <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
+          <div className="px-4 py-3 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <PackageCheck className="w-4 h-4 text-sky-600" />
+              <PackageCheck className="w-4 h-4 text-sky-600 shrink-0" />
               <h3 className="text-sm font-semibold text-slate-800">
                 {replacementMode
                   ? `老链接已有在途货件（不再加发，售罄前将全部消化：${activeResult.raw.inventory.fba_inbound_total.toLocaleString()} 件）`
                   : `领星已有在途货件明细（已精确对账至 ${activeResult.raw.inventory.fba_inbound_total.toLocaleString()} 件）`}
               </h3>
             </div>
+            <span
+              className="text-[10px] px-2 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200 font-medium"
+              title="所有已发在途货件的预计上架日均实时与「参数与活动日历」中设定的各仓头程到达天数保持一致"
+            >
+              已按参数时效实时重算
+            </span>
           </div>
           <div className="overflow-x-auto max-h-72">
-            {activeResult.raw.in_transit_shipments.length === 0 ? (
+            {inTransitShipments.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-400">当前无 FBA 在途货件</div>
             ) : (
               <table className="w-full text-xs border-separate border-spacing-0">
@@ -1202,7 +1211,7 @@ export default function SimulationTab({
                   </tr>
                 </thead>
                 <tbody className="[&_td]:border-b [&_td]:border-slate-100">
-                  {activeResult.raw.in_transit_shipments.map((s, idx) => (
+                  {inTransitShipments.map((s, idx) => (
                     <tr key={idx} className="hover:bg-slate-50">
                       <td className="px-3 py-2">
                         <div className="font-medium text-slate-800">{s.shipment_id || s.shipment_sn}</div>
@@ -1214,7 +1223,14 @@ export default function SimulationTab({
                         <div>{s.method}</div>
                         <div className="text-[10px] text-slate-400 truncate max-w-[130px]">{s.channel}</div>
                       </td>
-                      <td className="px-2 py-2">
+                      <td
+                        className="px-2 py-2"
+                        title={
+                          s.orig_eta_date && s.orig_eta_date !== s.eta_date
+                            ? `已按参数配置(${s.matched_channel_name || '当前渠道'} ${s.applied_transit_days || ''}天)实时更新，同步快照原推算为 ${s.orig_eta_date}`
+                            : undefined
+                        }
+                      >
                         <div className="font-medium text-sky-700">{s.eta_date}</div>
                         <div className="text-[10px] text-slate-400">
                           发于 {s.ship_date || '-'} ({s.eta_source})
