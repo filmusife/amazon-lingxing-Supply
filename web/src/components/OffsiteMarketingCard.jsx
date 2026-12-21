@@ -20,6 +20,7 @@ import {
   Clock,
   Flame,
   Package,
+  Globe,
 } from 'lucide-react';
 
 const DEFAULT_AI_CONFIG = {
@@ -29,6 +30,10 @@ const DEFAULT_AI_CONFIG = {
   model: 'gpt-4o-mini',
   temperature: 0.7,
   defaultTargetSite: 'ClickDeal',
+  proxyEnabled: false,
+  proxyProtocol: 'http',
+  proxyHost: '127.0.0.1',
+  proxyPort: '',
 };
 
 const PROVIDER_PRESETS = {
@@ -50,10 +55,10 @@ const PROVIDER_PRESETS = {
     shortName: 'Google',
     subtitle: 'Gemini REST API / 官方或反代',
     defaultBaseUrl: 'https://generativelanguage.googleapis.com',
-    defaultModel: 'gemini-2.5-flash',
+    defaultModel: 'gemini-3.5-flash-lite',
     baseUrlPlaceholder: 'https://generativelanguage.googleapis.com',
-    modelPlaceholder: 'gemini-2.5-flash',
-    quickModels: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    modelPlaceholder: 'gemini-3.5-flash-lite / gemini-4-hydrogen',
+    quickModels: ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'],
     baseUrlHint: '支持 Google 官方地址或 Gemini REST 反代，后端自动拼接 generateContent',
   },
 };
@@ -270,6 +275,10 @@ export default function OffsiteMarketingCard({
           baseUrl: aiConfig.baseUrl,
           apiKey: aiConfig.apiKey,
           model: aiConfig.model,
+          proxyEnabled: Boolean(aiConfig.proxyEnabled),
+          proxyProtocol: aiConfig.proxyProtocol || 'http',
+          proxyHost: aiConfig.proxyHost || '',
+          proxyPort: aiConfig.proxyPort || '',
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -284,6 +293,7 @@ export default function OffsiteMarketingCard({
           latencyMs: data.latencyMs,
           reply: data.reply || 'OK',
           model: data.model || aiConfig.model,
+          viaProxy: data.viaProxy || null,
         });
       }
     } catch (err) {
@@ -528,6 +538,16 @@ export default function OffsiteMarketingCard({
               : '未配置 API Key'}
           </span>
 
+          {aiConfig.proxyEnabled && String(aiConfig.proxyHost || '').trim() && String(aiConfig.proxyPort || '').trim() && (
+            <span
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-semibold bg-sky-50 text-sky-700 border border-sky-200 font-mono"
+              title="仅 AI 话术请求走此本地代理，领星 MCP 始终走国内直连"
+            >
+              <Globe className="w-3 h-3 shrink-0" />
+              {(aiConfig.proxyProtocol || 'http').toUpperCase()} {aiConfig.proxyHost}:{aiConfig.proxyPort}
+            </span>
+          )}
+
           {/* Collapsible Config Toggle */}
           <button
             type="button"
@@ -637,7 +657,7 @@ export default function OffsiteMarketingCard({
                   type={showApiKey ? 'text' : 'password'}
                   value={aiConfig.apiKey || ''}
                   onChange={(e) => updateAiConfig({ apiKey: e.target.value })}
-                  placeholder={providerKey === 'google' ? 'AIzaSy...' : 'sk-...'}
+                  placeholder={providerKey === 'google' ? 'AIzaSy... 或 AQ....' : 'sk-...'}
                   autoComplete="off"
                   className="w-full pl-2.5 pr-8 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-800 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/25 focus:border-indigo-400"
                 />
@@ -684,6 +704,108 @@ export default function OffsiteMarketingCard({
             </label>
           </div>
 
+          {/* AI-Only Local Proxy Row (LingXing MCP remains direct) */}
+          <div className="rounded-lg border border-slate-200/90 bg-white px-3 py-2.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={Boolean(aiConfig.proxyEnabled)}
+                  onChange={(e) =>
+                    updateAiConfig({
+                      proxyEnabled: e.target.checked,
+                      proxyHost: aiConfig.proxyHost || '127.0.0.1',
+                    })
+                  }
+                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                />
+                <Globe className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                <span>启用 AI 专用本地代理</span>
+                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/80">
+                  领星 MCP 保持国内直连
+                </span>
+              </label>
+
+              <div className="flex flex-wrap items-center gap-1 text-[10px] text-slate-500">
+                <span>常用端口快填：</span>
+                {[
+                  { label: 'v2rayN (10808)', host: '127.0.0.1', port: '10808', proto: 'http' },
+                  { label: 'Clash (7890)', host: '127.0.0.1', port: '7890', proto: 'http' },
+                ].map((preset) => {
+                  const active =
+                    Boolean(aiConfig.proxyEnabled) &&
+                    String(aiConfig.proxyHost || '').trim() === preset.host &&
+                    String(aiConfig.proxyPort || '').trim() === preset.port;
+                  return (
+                    <button
+                      key={preset.port}
+                      type="button"
+                      onClick={() =>
+                        updateAiConfig({
+                          proxyEnabled: true,
+                          proxyProtocol: aiConfig.proxyProtocol || preset.proto,
+                          proxyHost: preset.host,
+                          proxyPort: preset.port,
+                        })
+                      }
+                      className={`px-1.5 py-0.5 rounded border transition cursor-pointer ${
+                        active
+                          ? 'bg-sky-50 border-sky-300 text-sky-700 font-semibold'
+                          : 'bg-slate-50 border-slate-200 text-slate-600 hover:border-sky-300 hover:text-sky-700'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 text-xs items-end">
+              <label className="sm:col-span-3 block">
+                <span className="text-slate-600 font-medium text-[11px]">代理协议</span>
+                <select
+                  value={aiConfig.proxyProtocol === 'socks5' ? 'socks5' : 'http'}
+                  onChange={(e) => updateAiConfig({ proxyProtocol: e.target.value })}
+                  disabled={!aiConfig.proxyEnabled}
+                  className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-800 font-medium text-xs focus:outline-none focus:ring-2 focus:ring-sky-500/25 disabled:bg-slate-100 disabled:text-slate-400 cursor-pointer"
+                >
+                  <option value="http">HTTP 代理（通用 / 混合端口）</option>
+                  <option value="socks5">SOCKS5 代理（纯 SOCKS 端口）</option>
+                </select>
+              </label>
+
+              <label className="sm:col-span-4 block">
+                <span className="text-slate-600 font-medium text-[11px]">本地代理 IP / 主机</span>
+                <input
+                  type="text"
+                  value={aiConfig.proxyHost ?? '127.0.0.1'}
+                  onChange={(e) => updateAiConfig({ proxyHost: e.target.value })}
+                  disabled={!aiConfig.proxyEnabled}
+                  placeholder="127.0.0.1"
+                  className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-800 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-sky-500/25 disabled:bg-slate-100 disabled:text-slate-400"
+                />
+              </label>
+
+              <label className="sm:col-span-2 block">
+                <span className="text-slate-600 font-medium text-[11px]">代理端口</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={aiConfig.proxyPort ?? ''}
+                  onChange={(e) => updateAiConfig({ proxyPort: e.target.value.replace(/[^\d]/g, '').slice(0, 5) })}
+                  disabled={!aiConfig.proxyEnabled}
+                  placeholder="如 10808"
+                  className="mt-1 w-full px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-slate-800 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-sky-500/25 disabled:bg-slate-100 disabled:text-slate-400"
+                />
+              </label>
+
+              <div className="sm:col-span-3 text-[10px] text-slate-500 leading-relaxed pb-0.5">
+                海外官方接口（OpenAI / Google）超时时开启此项；关闭则直连。仅影响 AI 请求，不影响领星 MCP。
+              </div>
+            </div>
+          </div>
+
           {/* Test Connection Row */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/70">
             <span className="text-[11px] text-slate-500">
@@ -693,7 +815,7 @@ export default function OffsiteMarketingCard({
             <div className="flex flex-wrap items-center gap-2.5">
               {testResult && (
                 <div
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border max-w-md ${
+                  className={`inline-flex items-start gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium border max-w-xl ${
                     testResult.ok
                       ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                       : 'bg-red-50 text-red-700 border-red-200'
@@ -701,15 +823,16 @@ export default function OffsiteMarketingCard({
                 >
                   {testResult.ok ? (
                     <>
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      <span>
-                        连接成功 ({testResult.latencyMs}ms · {testResult.model})
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span className="break-words leading-snug">
+                        连接成功 ({testResult.latencyMs}ms · {testResult.model}
+                        {testResult.viaProxy ? ` · 经代理 ${testResult.viaProxy}` : ' · 直连'})
                       </span>
                     </>
                   ) : (
                     <>
-                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                      <span className="truncate" title={testResult.error}>
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span className="break-words leading-snug" title={testResult.error}>
                         {testResult.error}
                       </span>
                     </>

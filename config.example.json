@@ -106,6 +106,10 @@
     "apiKey": "",
     "model": "gpt-4o-mini",
     "temperature": 0.7,
-    "defaultTargetSite": "ClickDeal"
+    "defaultTargetSite": "ClickDeal",
+    "proxyEnabled": false,
+    "proxyProtocol": "http",
+    "proxyHost": "127.0.0.1",
+    "proxyPort": ""
   }
 }

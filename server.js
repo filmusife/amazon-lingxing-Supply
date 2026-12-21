@@ -118,7 +118,18 @@ function extractAiConfigInput(body) {
   const base = body.aiConfig && typeof body.aiConfig === 'object' && !Array.isArray(body.aiConfig)
     ? { ...body.aiConfig }
     : {};
-  for (const field of ['provider', 'baseUrl', 'apiKey', 'model', 'temperature', 'defaultTargetSite']) {
+  for (const field of [
+    'provider',
+    'baseUrl',
+    'apiKey',
+    'model',
+    'temperature',
+    'defaultTargetSite',
+    'proxyEnabled',
+    'proxyProtocol',
+    'proxyHost',
+    'proxyPort',
+  ]) {
     if (Object.prototype.hasOwnProperty.call(body, field) && body[field] !== undefined) {
       base[field] = body[field];
     }
