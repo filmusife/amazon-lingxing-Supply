@@ -73,7 +73,8 @@ export default function InventoryTableTab({
     const headers = [
       'MSKU', 'ASIN', '本地SKU', '品名', '店铺', '状态',
       '7天日均', '14天日均', '30天日均', '30天总销', '预期日销(未来30天均)', '是否手动覆写', '断货失真标记',
-      'FBA可售', 'FC转运/处理中', '架上合计', 'FBA在途', '海外仓/AWD', '国内本地仓', '采购在制',
+      'FBA可售', 'FC转运/处理中', '架上合计', 'FBA在途', '海外仓/AWD', '国内本地仓',
+      '本人在制', '他人在制', '已借用他人在制', '全司在制合计', '有效计入在制',
       '当前架上DOS(天)', '含在途DOS(天)', '健康状态', '不发预计断货日', '下次建议发货日', '下次建议发货量', '箱规', '物流渠道',
     ];
     const rows = filtered.map((r) => [
@@ -96,7 +97,11 @@ export default function InventoryTableTab({
       r.raw.inventory.fba_inbound_total,
       r.raw.inventory.oversea_valid + r.raw.inventory.awd_valid,
       r.raw.inventory.local_valid,
-      r.raw.inventory.purchase_in_transit,
+      r.poBreakdown ? r.poBreakdown.poOwnQty : r.raw.inventory.purchase_in_transit,
+      r.poBreakdown ? r.poBreakdown.poOtherQty : 0,
+      r.poBreakdown ? r.poBreakdown.poBorrowedQty : 0,
+      r.poBreakdown ? r.poBreakdown.poCompanyTotal : r.raw.inventory.purchase_in_transit,
+      r.poBreakdown ? r.poBreakdown.poEffectiveInTransit : r.raw.inventory.purchase_in_transit,
       r.currentDos,
       r.totalFbaAndInboundDos,
       r.health.label,
@@ -343,7 +348,7 @@ export default function InventoryTableTab({
                       </div>
                     </td>
 
-                    {/* Local & PO Pipeline */}
+                    {/* Local & PO Pipeline (Own vs Other vs Company) */}
                     <td className="px-2 py-2.5 text-right tabular-nums">
                       <div className="text-slate-800">
                         仓 {r.raw.inventory.local_valid.toLocaleString()}
@@ -353,8 +358,20 @@ export default function InventoryTableTab({
                           </span>
                         )}
                       </div>
-                      <div className="text-[10px] text-amber-700">
-                        在制 {r.raw.inventory.purchase_in_transit.toLocaleString()}
+                      <div
+                        className="text-[10px] text-amber-700"
+                        title={
+                          r.poBreakdown
+                            ? `本人 ${r.poBreakdown.poOwnQty} / 他人 ${r.poBreakdown.poOtherQty} / 公共 ${r.poBreakdown.poUnattributedQty} / 全司 ${r.poBreakdown.poCompanyTotal}`
+                            : undefined
+                        }
+                      >
+                        可用制 {(r.poBreakdown ? r.poBreakdown.poEffectiveInTransit : r.raw.inventory.purchase_in_transit).toLocaleString()}
+                        {r.poBreakdown && r.poBreakdown.poOtherQty > 0 && (
+                          <span className="text-violet-600 ml-1">
+                            (他{r.poBreakdown.poOtherQty.toLocaleString()})
+                          </span>
+                        )}
                       </div>
                     </td>
 

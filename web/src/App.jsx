@@ -16,7 +16,7 @@ import {
   AlertCircle,
   X,
 } from 'lucide-react';
-import { runInventoryEngine } from './engine/inventoryEngine';
+import { runInventoryEngine, runCrossSiteCompanyEngine } from './engine/inventoryEngine';
 import DashboardTab from './components/DashboardTab';
 import InventoryTableTab from './components/InventoryTableTab';
 import SimulationTab from './components/SimulationTab';
@@ -48,6 +48,7 @@ const TABS = [
 
 export default function App() {
   const [snapshot, setSnapshot] = useState(null);
+  const [allSnapshots, setAllSnapshots] = useState([]);
   const [config, setConfig] = useState(null);
   const [principals, setPrincipals] = useState([]);
   const [marketplaces, setMarketplaces] = useState(DEFAULT_MARKETPLACES);
@@ -69,19 +70,41 @@ export default function App() {
   const saveTimerRef = useRef(null);
   const pollTimerRef = useRef(null);
 
+  const refreshAllSnapshots = async () => {
+    try {
+      const res = await fetch('/api/snapshots/all');
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.snapshots)) {
+          setAllSnapshots(data.snapshots);
+        }
+      }
+    } catch {}
+  };
+
   useEffect(() => {
     async function load() {
       try {
-        const [snapRes, cfgRes, prinRes] = await Promise.all([
+        const [snapRes, cfgRes, prinRes, allSnapRes] = await Promise.all([
           fetch('/api/snapshot'),
           fetch('/api/config'),
           fetch('/api/principals'),
+          fetch('/api/snapshots/all'),
         ]);
         if (!cfgRes.ok) {
           throw new Error('无法读取本地配置接口，请确认本地服务已启动');
         }
         const cfgData = await cfgRes.json();
         setConfig(cfgData);
+
+        if (allSnapRes.ok) {
+          try {
+            const allData = await allSnapRes.json();
+            if (Array.isArray(allData.snapshots)) {
+              setAllSnapshots(allData.snapshots);
+            }
+          } catch {}
+        }
 
         let loadedPrincipals = [];
         if (prinRes.ok) {
@@ -180,6 +203,7 @@ export default function App() {
       if (data.cachedKeys) {
         setCachedKeys(data.cachedKeys);
       }
+      refreshAllSnapshots();
       if (data.snapshot.mskus?.length > 0) {
         setSelectedMsku(data.snapshot.mskus[0].msku);
       } else {
@@ -274,10 +298,37 @@ export default function App() {
     return { ...snapshot, mskus, local_skus };
   }, [snapshot, selectedStore]);
 
+  const companyPortfolio = useMemo(() => {
+    if (!config) return null;
+    const mergedList = [...allSnapshots];
+    if (snapshot && snapshot.meta) {
+      const curKey = `${snapshot.meta.principal_uid}_${String(snapshot.meta.marketplace || 'US').toUpperCase()}`;
+      const idx = mergedList.findIndex(
+        (s) => `${s.meta?.principal_uid}_${String(s.meta?.marketplace || 'US').toUpperCase()}` === curKey
+      );
+      if (idx >= 0) mergedList[idx] = snapshot;
+      else if ((snapshot.mskus || []).length > 0) mergedList.push(snapshot);
+    }
+    return runCrossSiteCompanyEngine(
+      mergedList,
+      config,
+      snapshot?.meta?.principal_uid || selectedPrincipalUid,
+      snapshot?.meta?.principal_name || '',
+      snapshot?.meta?.marketplace || selectedSite
+    );
+  }, [allSnapshots, snapshot, config, selectedPrincipalUid, selectedSite]);
+
   const engineResult = useMemo(() => {
     if (!scopedSnapshot || !config) return null;
-    return runInventoryEngine(scopedSnapshot, config);
-  }, [scopedSnapshot, config]);
+    return runInventoryEngine(scopedSnapshot, config, companyPortfolio?.peerMapBySku || null);
+  }, [scopedSnapshot, config, companyPortfolio]);
+
+  const handleUpdateGlobalConfig = (patch) => {
+    persistConfig({
+      ...config,
+      global: { ...(config.global || {}), ...patch },
+    });
+  };
 
   const handleUpdateMskuOverride = (msku, patch) => {
     const prev = config.mskuOverrides?.[msku] || {};
@@ -735,10 +786,14 @@ export default function App() {
             {activeTab === 'purchase' && (
               <PurchasePlanTab
                 engineResult={engineResult}
+                companyPortfolio={companyPortfolio}
+                snapshot={snapshot}
                 config={config}
                 onUpdateSkuOverride={handleUpdateSkuOverride}
                 onUpdatePurchaseDraft={handleUpdatePurchaseDraft}
+                onUpdateGlobalConfig={handleUpdateGlobalConfig}
                 onSelectMskuForSim={handleSelectMskuForSim}
+                onSwitchPrincipalOrSite={switchPrincipalOrSite}
               />
             )}
 

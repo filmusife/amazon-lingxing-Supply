@@ -207,16 +207,23 @@ export default function SimulationTab({
   const inTransitShipments =
     activeResult.inTransitShipments || activeResult.raw.in_transit_shipments || [];
 
+  const pb = activeResult.poBreakdown;
   const localReadyQty =
     (activeResult.raw.inventory.local_valid || 0) + (activeResult.raw.inventory.local_qc || 0);
-  const poInTransitQty = activeResult.raw.inventory.purchase_in_transit || 0;
-  const poPlanQty = activeResult.raw.inventory.purchase_plan || 0;
+  const poInTransitQty = pb ? pb.poEffectiveInTransit : (activeResult.raw.inventory.purchase_in_transit || 0);
+  const poOwnQty = pb ? pb.poOwnQty : poInTransitQty;
+  const poOtherQty = pb ? pb.poOtherQty : 0;
+  const poBorrowedQty = pb ? pb.poBorrowedQty : 0;
+  const poCompanyTotalQty = pb ? pb.poCompanyTotal : (activeResult.raw.inventory.purchase_in_transit || 0);
+  const poPlanQty = pb ? pb.poEffectivePlan : (activeResult.raw.inventory.purchase_plan || 0);
   const overseaAndAwdQty =
     (activeResult.raw.inventory.oversea_valid || 0) + (activeResult.raw.inventory.awd_valid || 0);
   const openPoCount = (activeResult.raw.open_purchase_orders || []).length;
 
   const renderSourceSplitTags = (split) => {
     if (!split) return null;
+    const ownPoUsed = split.fromOwnPo !== undefined ? split.fromOwnPo : split.fromPo;
+    const borrowedPoUsed = split.fromBorrowedPo || 0;
     return (
       <span className="inline-flex flex-wrap items-center gap-1">
         {split.fromLocal > 0 && (
@@ -235,23 +242,31 @@ export default function SimulationTab({
             海外仓 {split.fromOversea.toLocaleString()}
           </span>
         )}
-        {split.fromPo > 0 && (
+        {ownPoUsed > 0 && (
           <span
             className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-semibold"
             title={
               split.fromPoNotYetArrived > 0
-                ? `消耗当前工厂在制采购单（其中 ${split.fromPoNotYetArrived.toLocaleString()} 件预计晚于本批发货日到货，请留意交期）`
-                : '消耗当前工厂在制采购单（预计发运前可到货）'
+                ? `消耗本人/公共在制采购单（部分预计晚于本批发货日到货，请留意交期）`
+                : '消耗本人/公共工厂在制采购单（预计发运前可到货）'
             }
           >
-            目前在制 {split.fromPo.toLocaleString()}
-            {split.fromPoNotYetArrived > 0 ? '·待到' : ''}
+            本人在制 {ownPoUsed.toLocaleString()}
+            {split.fromPoNotYetArrived > 0 && borrowedPoUsed === 0 ? '·待到' : ''}
+          </span>
+        )}
+        {borrowedPoUsed > 0 && (
+          <span
+            className="px-1.5 py-0.5 rounded bg-violet-50 text-violet-800 border border-violet-200 text-[10px] font-semibold"
+            title="本部分消耗已勾选借用/共享的他人采购在制"
+          >
+            借用他人在制 {borrowedPoUsed.toLocaleString()}
           </span>
         )}
         {split.fromNewOrder > 0 && (
           <span
             className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 text-[10px] font-semibold"
-            title="本地仓与在制PO已耗尽，本部分需新下工厂采购计划"
+            title="本地仓与可用在制PO已耗尽，本部分需新下工厂采购计划"
           >
             新下计划 {split.fromNewOrder.toLocaleString()}
           </span>
@@ -424,12 +439,23 @@ export default function SimulationTab({
               仓 {localReadyQty.toLocaleString()}
             </span>
             <span className="text-slate-300 font-normal">/</span>
-            <span className="text-amber-700" title="工厂在制采购单待到货量">
+            <span
+              className="text-amber-700"
+              title={`当前有效计入在制 ${poInTransitQty.toLocaleString()} 件（本人 ${poOwnQty.toLocaleString()} / 借用 ${poBorrowedQty.toLocaleString()} / 全司合计 ${poCompanyTotalQty.toLocaleString()}）`}
+            >
               制 {poInTransitQty.toLocaleString()}
             </span>
           </div>
           <div className="text-[11px] text-slate-400 truncate">
-            {openPoCount > 0 ? `在制 ${openPoCount} 单` : '无在制PO'}
+            {poOtherQty > 0 ? (
+              <span className="text-violet-600 font-medium">
+                他人制 {poOtherQty.toLocaleString()} · 全司 {poCompanyTotalQty.toLocaleString()}
+              </span>
+            ) : openPoCount > 0 ? (
+              `在制 ${openPoCount} 单`
+            ) : (
+              '无在制PO'
+            )}
             {poPlanQty > 0 ? ` · 计划 ${poPlanQty}` : ''}
             {overseaAndAwdQty > 0 ? ` · 海外 ${overseaAndAwdQty}` : ''}
           </div>
@@ -1278,9 +1304,11 @@ export default function SimulationTab({
               <span>货源扣减顺序：</span>
               <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">① 本地仓现货</span>
               <span>→</span>
-              <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-medium">② 目前在制PO</span>
+              <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-medium">② 本人在制PO</span>
               <span>→</span>
-              <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-medium">③ 新下采购计划</span>
+              <span className="px-1.5 py-0.5 rounded bg-violet-50 text-violet-800 border border-violet-200 font-medium">③ 借用他人制(若勾选)</span>
+              <span>→</span>
+              <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-medium">④ 新下采购计划</span>
             </div>
             <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
               {repResult.newBatches.length === 0 ? (
@@ -1386,9 +1414,11 @@ export default function SimulationTab({
               <span>货源扣减顺序：</span>
               <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">① 本地仓现货</span>
               <span>→</span>
-              <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-medium">② 目前在制PO</span>
+              <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-medium">② 本人在制PO</span>
               <span>→</span>
-              <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-medium">③ 新下采购计划</span>
+              <span className="px-1.5 py-0.5 rounded bg-violet-50 text-violet-800 border border-violet-200 font-medium">③ 借用他人制(若勾选)</span>
+              <span>→</span>
+              <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-medium">④ 新下采购计划</span>
             </div>
             <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
               {activeResult.plannedShipments.length === 0 ? (

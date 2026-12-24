@@ -19,6 +19,8 @@
     "usdCnyRate": 7.25,
     "includeOverseaInShippable": true,
     "includeAwdInShippable": true,
+    "poOwnershipMode": "own",
+    "includeUnattributedPo": true,
     "simulationHorizonDays": 180
   },
   "channels": [

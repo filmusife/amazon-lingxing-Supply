@@ -159,6 +159,57 @@ function listCachedPrincipalUids(site = 'US') {
     .map((k) => Number(k.split('_')[0]));
 }
 
+function loadAllCachedSnapshots() {
+  if (!fs.existsSync(SNAPSHOTS_DIR)) return [];
+  const files = fs.readdirSync(SNAPSHOTS_DIR).filter((f) => f.endsWith('.json'));
+  const byKey = new Map();
+
+  // Pass 1: modern {uid}_{SITE}.json takes precedence over legacy {uid}.json
+  for (const f of files) {
+    const mSite = f.match(/^(\d+)_([A-Z]{2})\.json$/);
+    if (!mSite) continue;
+    const key = `${mSite[1]}_${mSite[2]}`;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(SNAPSHOTS_DIR, f), 'utf-8'));
+      if (parsed && parsed.meta) {
+        byKey.set(key, {
+          key,
+          file: f,
+          snapshot: parsed,
+        });
+      }
+    } catch {}
+  }
+
+  // Pass 2: legacy {uid}.json (treated as US only if {uid}_US.json doesn't already exist)
+  for (const f of files) {
+    const mLegacy = f.match(/^(\d+)\.json$/);
+    if (!mLegacy) continue;
+    const key = `${mLegacy[1]}_US`;
+    if (byKey.has(key)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(SNAPSHOTS_DIR, f), 'utf-8'));
+      if (parsed && parsed.meta) {
+        byKey.set(key, {
+          key,
+          file: f,
+          snapshot: parsed,
+        });
+      }
+    } catch {}
+  }
+
+  return Array.from(byKey.values())
+    .map((entry) => entry.snapshot)
+    .filter((s) => Array.isArray(s.mskus) && s.mskus.length > 0)
+    .sort((a, b) => {
+      const pa = String(a.meta?.principal_name || '');
+      const pb = String(b.meta?.principal_name || '');
+      if (pa !== pb) return pa.localeCompare(pb, 'zh-CN');
+      return String(a.meta?.marketplace || 'US').localeCompare(String(b.meta?.marketplace || 'US'));
+    });
+}
+
 function serveStatic(req, res, pathname) {
   let rel = pathname === '/' ? '/index.html' : pathname;
   rel = decodeURIComponent(rel).replace(/\.\./g, '');
@@ -311,6 +362,15 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    if (pathname === '/api/snapshots/all' && req.method === 'GET') {
+      const snapshots = loadAllCachedSnapshots();
+      return sendJson(res, 200, {
+        snapshots,
+        count: snapshots.length,
+        cachedKeys: listCachedSnapshotKeys(),
+      });
+    }
+
     if (pathname === '/api/snapshot' && req.method === 'GET') {
       const uidParam = urlObj.searchParams.get('uid');
       const siteParam = (urlObj.searchParams.get('site') || 'US').toUpperCase();
@@ -371,6 +431,16 @@ const server = http.createServer(async (req, res) => {
       if (!cfg.syncedDealOverrides) {
         cfg.syncedDealOverrides = {};
         migrated = true;
+      }
+      if (cfg.global && typeof cfg.global === 'object') {
+        if (!cfg.global.poOwnershipMode) {
+          cfg.global.poOwnershipMode = 'own';
+          migrated = true;
+        }
+        if (cfg.global.includeUnattributedPo === undefined) {
+          cfg.global.includeUnattributedPo = true;
+          migrated = true;
+        }
       }
       if (!cfg.aiConfig || typeof cfg.aiConfig !== 'object' || Array.isArray(cfg.aiConfig)) {
         cfg.aiConfig = { ...DEFAULT_AI_CONFIG };

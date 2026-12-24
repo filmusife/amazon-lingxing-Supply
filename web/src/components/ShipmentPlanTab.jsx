@@ -293,7 +293,13 @@ export default function ShipmentPlanTab({
                             </span>
                           </div>
                           <div className="text-[10px] text-slate-400 mt-0.5">
-                            当前国内仓 {s.localReadyNow.toLocaleString()} · 采购在制 {s.poPipeline.toLocaleString()}
+                            国内仓 {s.localReadyNow.toLocaleString()} · 可用在制 {s.poPipeline.toLocaleString()}
+                            {s.poOtherTotal > 0 && (
+                              <span className="text-violet-600 ml-1">
+                                (他人在制 {s.poOtherTotal.toLocaleString()}
+                                {s.poBorrowedPipeline > 0 ? `·已借${s.poBorrowedPipeline.toLocaleString()}` : ''})
+                              </span>
+                            )}
                           </div>
                         </td>
                         <td className="px-2 py-2.5 text-right tabular-nums whitespace-nowrap">

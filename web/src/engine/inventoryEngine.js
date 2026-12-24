@@ -876,20 +876,130 @@ export function simulateMsku(mskuObj, config, baseDate, syncedDealEvents = []) {
   };
 }
 
-/**
- * Run full portfolio computation:
- * 1. Simulate all 57 MSKUs
- * 2. Aggregate by Local SKU for Factory Purchase Order planning & domestic stock coverage checks
- * 3. Compute executive dashboard KPIs
- */
-export function runInventoryEngine(snapshot, config) {
-  if (!snapshot || !config) return null;
-  const baseDate = snapshot.meta?.snapshot_date || '2026-11-30';
-  const g = config.global;
+const SITE_CODE_TO_NAME = {
+  US: '美国',
+  CA: '加拿大',
+  UK: '英国',
+  DE: '德国',
+  FR: '法国',
+  IT: '意大利',
+  ES: '西班牙',
+  NL: '荷兰',
+  PL: '波兰',
+  SE: '瑞典',
+};
 
-  // 0. Build active synced Amazon Deal events (automatically excludes canceled deals & respects user multiplier overrides)
+export function resolveSiteName(codeOrName = '') {
+  const raw = String(codeOrName || '').trim();
+  if (!raw) return '';
+  const upper = raw.toUpperCase();
+  return SITE_CODE_TO_NAME[upper] || raw;
+}
+
+export function buildPoKey(po, idx = 0) {
+  if (!po) return `po_${idx}`;
+  if (po.po_key) return String(po.po_key);
+  const sn = po.order_sn || 'PO';
+  const pl = po.plan_sn || po.expect_date || String(idx);
+  const qty = po.qty_total ?? po.qty_remaining ?? 0;
+  return `${sn}__${pl}__${qty}`;
+}
+
+export function buildPlanKey(pl, idx = 0) {
+  if (!pl) return `plan_${idx}`;
+  if (pl.plan_key) return String(pl.plan_key);
+  return `PLAN__${pl.plan_sn || pl.expect_date || idx}__${pl.qty || 0}`;
+}
+
+/**
+ * Classify a Purchase Order or Purchase Plan item relative to the active operator & marketplace.
+ * Returns ownerType: 'own' | 'other' | 'unattributed'
+ */
+export function classifyPoOwnership(item, ctx = {}) {
+  const principalName = String(ctx.principalName || '').trim();
+  const marketplaceName = resolveSiteName(ctx.marketplaceName || ctx.marketplaceCode || '');
+  const storeSet = ctx.storeSet || new Set();
+  const mskuSet = ctx.mskuSet || new Set();
+
+  const creators = Array.isArray(item?.creators)
+    ? item.creators.map((c) => String(c || '').trim()).filter(Boolean)
+    : [];
+  const countryName = resolveSiteName(item?.country_name || item?.marketplace || '');
+  const sellerName = String(item?.seller_name || '').trim();
+  const itemMskus = Array.isArray(item?.mskus) ? item.mskus.map((m) => String(m || '').trim()).filter(Boolean) : [];
+
+  const siteConflict = Boolean(countryName && marketplaceName && countryName !== marketplaceName);
+
+  if (creators.length > 0) {
+    const hasSelf = Boolean(principalName && creators.includes(principalName));
+    if (hasSelf) {
+      if (siteConflict) {
+        return {
+          ownerType: 'other',
+          isSameOwnerOtherSite: true,
+          ownerNames: creators,
+          siteLabel: countryName,
+          ownerLabel: `${principalName}·${countryName}站`,
+        };
+      }
+      return {
+        ownerType: 'own',
+        isSameOwnerOtherSite: false,
+        ownerNames: creators,
+        siteLabel: countryName || marketplaceName,
+        ownerLabel: principalName,
+      };
+    }
+    const otherNames = creators.join('/');
+    return {
+      ownerType: 'other',
+      isSameOwnerOtherSite: false,
+      ownerNames: creators,
+      siteLabel: countryName,
+      ownerLabel: countryName ? `${otherNames}·${countryName}` : otherNames,
+    };
+  }
+
+  // No explicit purchase plan creator (direct PO / legacy record)
+  if (itemMskus.some((mk) => mskuSet.has(mk))) {
+    return {
+      ownerType: 'own',
+      isSameOwnerOtherSite: false,
+      ownerNames: principalName ? [principalName] : [],
+      siteLabel: countryName || marketplaceName,
+      ownerLabel: principalName || '本人',
+    };
+  }
+  if (siteConflict) {
+    return {
+      ownerType: 'other',
+      isSameOwnerOtherSite: false,
+      ownerNames: [],
+      siteLabel: countryName,
+      ownerLabel: `未标提报人·${countryName}`,
+    };
+  }
+  if (sellerName && storeSet.has(sellerName)) {
+    return {
+      ownerType: 'own',
+      isSameOwnerOtherSite: false,
+      ownerNames: principalName ? [principalName] : [],
+      siteLabel: countryName || marketplaceName,
+      ownerLabel: principalName || sellerName,
+    };
+  }
+  return {
+    ownerType: 'unattributed',
+    isSameOwnerOtherSite: false,
+    ownerNames: [],
+    siteLabel: countryName,
+    ownerLabel: countryName ? `公共/未标提报人·${countryName}` : '公共/未标提报人',
+  };
+}
+
+function buildSyncedDealEvents(snapshot, config) {
   const syncedOverrides = config.syncedDealOverrides || {};
-  const syncedDealEvents = (snapshot.synced_deals || [])
+  return (snapshot.synced_deals || [])
     .filter((d) => !d.isCanceled)
     .map((d) => {
       const ov = syncedOverrides[d.promotionId] || {};
@@ -909,6 +1019,40 @@ export function runInventoryEngine(snapshot, config) {
         enabled: ov.enabled !== undefined ? Boolean(ov.enabled) : true,
       };
     });
+}
+
+function ensureUniqueKeys(items, keyFn) {
+  const seen = new Map();
+  return items.map((item, idx) => {
+    const base = keyFn(item, idx);
+    const count = (seen.get(base) || 0) + 1;
+    seen.set(base, count);
+    return count === 1 ? base : `${base}#${count}`;
+  });
+}
+
+/**
+ * Run full portfolio computation:
+ * 1. Simulate all MSKUs in the active snapshot
+ * 2. Aggregate by Local SKU with PO ownership separation (own vs other vs unattributed) & optional per-PO borrowing
+ * 3. Compute executive dashboard KPIs
+ */
+export function runInventoryEngine(snapshot, config, crossSitePeerMap = null) {
+  if (!snapshot || !config) return null;
+  const baseDate = snapshot.meta?.snapshot_date || '2026-11-30';
+  const g = config.global;
+  const principalName = String(snapshot.meta?.principal_name || '').trim();
+  const principalUid = Number(snapshot.meta?.principal_uid || 0);
+  const marketplaceCode = String(snapshot.meta?.marketplace || 'US').toUpperCase();
+  const marketplaceName = resolveSiteName(snapshot.meta?.marketplace_name || marketplaceCode);
+  const storeSet = new Set((snapshot.mskus || []).map((m) => m.store_name).filter(Boolean));
+  const mskuSet = new Set((snapshot.mskus || []).map((m) => m.msku).filter(Boolean));
+
+  const globalPoMode = g.poOwnershipMode === 'company' ? 'company' : 'own';
+  const includeUnattributedPo = g.includeUnattributedPo !== false;
+
+  // 0. Build active synced Amazon Deal events (automatically excludes canceled deals & respects user multiplier overrides)
+  const syncedDealEvents = buildSyncedDealEvents(snapshot, config);
 
   // 1. Simulate all MSKUs
   const mskuResults = (snapshot.mskus || []).map((m) => simulateMsku(m, config, baseDate, syncedDealEvents));
@@ -919,6 +1063,7 @@ export function runInventoryEngine(snapshot, config) {
 
   // 2. Aggregate by Local SKU for Purchase Planning & Domestic Stock Allocation
   const skuPlans = [];
+  const skuPlanMap = {};
   const allShipments = [];
 
   for (const skuInfo of snapshot.local_skus || []) {
@@ -929,6 +1074,9 @@ export function runInventoryEngine(snapshot, config) {
     const boxPcs = Number(sOverride.boxPcs || skuInfo.default_box_pcs || 12);
     const unitCostCny = Number(sOverride.unitCostCny || skuInfo.unit_cost_cny || 65);
     const purchaseCoverDays = Number(g.purchaseCoverDays || 45);
+    const skuPoScope = sOverride.poScope || 'inherit'; // 'inherit' | 'own' | 'company'
+    const effectivePoMode = skuPoScope === 'inherit' ? globalPoMode : skuPoScope;
+    const borrowedPoKeySet = new Set(Array.isArray(sOverride.borrowedPoKeys) ? sOverride.borrowedPoKeys : []);
 
     const linkedResults = (skuInfo.mskus || [])
       .map((mk) => mskuResultMap[mk])
@@ -945,41 +1093,187 @@ export function runInventoryEngine(snapshot, config) {
     const awdReady = g.includeAwdInShippable ? (skuInfo.awd_valid || 0) : 0;
     const totalReadyPool = localReady + overseaReady + awdReady;
 
-    // Open factory PO arrivals mapped by day
+    // Classify & map open factory POs + pending purchase plans by ownership (own / other / unattributed)
     const horizon = Math.min(240, Math.max(90, Number(g.simulationHorizonDays) || 180));
-    const poArrivalByDay = new Array(horizon + 10).fill(0);
+    const ownPoArrivalByDay = new Array(horizon + 10).fill(0);
+    const borrowedPoArrivalByDay = new Array(horizon + 10).fill(0);
+
+    const rawOpenPos = (skuInfo.open_purchase_orders || []).filter((po) => (po.qty_remaining || 0) > 0);
+    const poKeys = ensureUniqueKeys(rawOpenPos, buildPoKey);
+    const ownCtx = { principalName, marketplaceName, marketplaceCode, storeSet, mskuSet };
+
     let poOpenMatched = 0;
+    let poOwnQty = 0;
+    let poOtherQty = 0;
+    let poUnattributedOpenQty = 0;
+    let poBorrowedFromPos = 0;
+    let poExcludedOtherFromPos = 0;
+    const otherOwnersMap = {};
 
-    for (const po of skuInfo.open_purchase_orders || []) {
-      const q = po.qty_remaining || 0;
-      if (q <= 0) continue;
-      let idx = po.expect_date ? diffDays(po.expect_date, baseDate) : Math.round(factoryLeadDays * 0.6);
-      if (idx < 0) idx = 3;
-      if (idx < poArrivalByDay.length) {
-        poArrivalByDay[idx] += q;
-        poOpenMatched += q;
+    const addOtherOwnerStat = (label, site, qty, isPlan = false) => {
+      const k = `${label}__${site || ''}`;
+      if (!otherOwnersMap[k]) {
+        otherOwnersMap[k] = { label, site: site || '', poQty: 0, planQty: 0, totalQty: 0 };
       }
-    }
-    // Reconcile any extra purchase_in_transit or purchase_plan from LingXing SCM not in open POs
-    const extraPoQty = Math.max(0, (skuInfo.purchase_in_transit || 0) - poOpenMatched);
-    if (extraPoQty > 0) {
-      const idx = Math.min(poArrivalByDay.length - 1, Math.round(factoryLeadDays * 0.7));
-      poArrivalByDay[idx] += extraPoQty;
-    }
-    const planQty = skuInfo.purchase_plan || 0;
-    if (planQty > 0) {
-      const idx = Math.min(poArrivalByDay.length - 1, factoryLeadDays);
-      poArrivalByDay[idx] += planQty;
+      if (isPlan) otherOwnersMap[k].planQty += qty;
+      else otherOwnersMap[k].poQty += qty;
+      otherOwnersMap[k].totalQty += qty;
+    };
+
+    const annotatedOpenPos = rawOpenPos.map((po, idx) => {
+      const poKey = poKeys[idx];
+      const q = po.qty_remaining || 0;
+      poOpenMatched += q;
+      const cls = classifyPoOwnership(po, ownCtx);
+      let arriveIdx = po.expect_date ? diffDays(po.expect_date, baseDate) : Math.round(factoryLeadDays * 0.6);
+      if (arriveIdx < 0) arriveIdx = 3;
+
+      let isIncluded = false;
+      let isBorrowed = false;
+      let supplyRole = 'excluded_other';
+
+      if (cls.ownerType === 'own') {
+        poOwnQty += q;
+        isIncluded = true;
+        supplyRole = 'own';
+        if (arriveIdx < ownPoArrivalByDay.length) ownPoArrivalByDay[arriveIdx] += q;
+      } else if (cls.ownerType === 'unattributed') {
+        poUnattributedOpenQty += q;
+        isIncluded = includeUnattributedPo;
+        supplyRole = isIncluded ? 'unattributed' : 'excluded_unattributed';
+        if (isIncluded && arriveIdx < ownPoArrivalByDay.length) ownPoArrivalByDay[arriveIdx] += q;
+      } else {
+        poOtherQty += q;
+        const primaryOwner = cls.ownerNames.length > 0 ? cls.ownerNames.join('/') : cls.ownerLabel;
+        addOtherOwnerStat(primaryOwner, cls.siteLabel, q, false);
+        const explicitlyBorrowed = borrowedPoKeySet.has(poKey);
+        isBorrowed = effectivePoMode === 'company' || explicitlyBorrowed;
+        isIncluded = isBorrowed;
+        supplyRole = isBorrowed ? 'borrowed' : 'excluded_other';
+        if (isBorrowed) {
+          poBorrowedFromPos += q;
+          if (arriveIdx < borrowedPoArrivalByDay.length) borrowedPoArrivalByDay[arriveIdx] += q;
+        } else {
+          poExcludedOtherFromPos += q;
+        }
+      }
+
+      return {
+        ...po,
+        poKey,
+        ownerType: cls.ownerType,
+        ownerLabel: cls.ownerLabel,
+        ownerNames: cls.ownerNames,
+        siteLabel: cls.siteLabel,
+        isSameOwnerOtherSite: cls.isSameOwnerOtherSite,
+        isIncluded,
+        isBorrowed,
+        isExplicitlyBorrowed: borrowedPoKeySet.has(poKey),
+        supplyRole,
+      };
+    });
+
+    // Reconcile any extra purchase_in_transit from LingXing SCM not matched in open POs
+    const poUnlinkedDiff = Math.max(0, (skuInfo.purchase_in_transit || 0) - poOpenMatched);
+    const poUnattributedQty = poUnattributedOpenQty + poUnlinkedDiff;
+    if (poUnlinkedDiff > 0 && includeUnattributedPo) {
+      const idx = Math.min(ownPoArrivalByDay.length - 1, Math.round(factoryLeadDays * 0.7));
+      ownPoArrivalByDay[idx] += poUnlinkedDiff;
     }
 
-    const totalPoPipeline = poOpenMatched + extraPoQty + planQty;
+    // Classify & map open purchase plans (pending approval / waiting to order)
+    const rawOpenPlans = (skuInfo.open_purchase_plans || []).filter((pl) => (pl.qty || 0) > 0);
+    const planKeys = ensureUniqueKeys(rawOpenPlans, buildPlanKey);
+
+    let planOpenMatched = 0;
+    let planOwnQty = 0;
+    let planOtherQty = 0;
+    let planUnattributedOpenQty = 0;
+    let planBorrowedQty = 0;
+    let planExcludedOtherQty = 0;
+
+    const annotatedOpenPlans = rawOpenPlans.map((pl, idx) => {
+      const planKey = planKeys[idx];
+      const q = pl.qty || 0;
+      planOpenMatched += q;
+      const cls = classifyPoOwnership(pl, ownCtx);
+      let arriveIdx = pl.expect_date ? diffDays(pl.expect_date, baseDate) : factoryLeadDays;
+      if (arriveIdx < 0) arriveIdx = Math.min(factoryLeadDays, 14);
+
+      let isIncluded = false;
+      let isBorrowed = false;
+      let supplyRole = 'excluded_other';
+
+      if (cls.ownerType === 'own') {
+        planOwnQty += q;
+        isIncluded = true;
+        supplyRole = 'own';
+        if (arriveIdx < ownPoArrivalByDay.length) ownPoArrivalByDay[arriveIdx] += q;
+      } else if (cls.ownerType === 'unattributed') {
+        planUnattributedOpenQty += q;
+        isIncluded = includeUnattributedPo;
+        supplyRole = isIncluded ? 'unattributed' : 'excluded_unattributed';
+        if (isIncluded && arriveIdx < ownPoArrivalByDay.length) ownPoArrivalByDay[arriveIdx] += q;
+      } else {
+        planOtherQty += q;
+        const primaryOwner = cls.ownerNames.length > 0 ? cls.ownerNames.join('/') : cls.ownerLabel;
+        addOtherOwnerStat(primaryOwner, cls.siteLabel, q, true);
+        const explicitlyBorrowed = borrowedPoKeySet.has(planKey);
+        isBorrowed = effectivePoMode === 'company' || explicitlyBorrowed;
+        isIncluded = isBorrowed;
+        supplyRole = isBorrowed ? 'borrowed' : 'excluded_other';
+        if (isBorrowed) {
+          planBorrowedQty += q;
+          if (arriveIdx < borrowedPoArrivalByDay.length) borrowedPoArrivalByDay[arriveIdx] += q;
+        } else {
+          planExcludedOtherQty += q;
+        }
+      }
+
+      return {
+        ...pl,
+        planKey,
+        ownerType: cls.ownerType,
+        ownerLabel: cls.ownerLabel,
+        ownerNames: cls.ownerNames,
+        siteLabel: cls.siteLabel,
+        isSameOwnerOtherSite: cls.isSameOwnerOtherSite,
+        isIncluded,
+        isBorrowed,
+        isExplicitlyBorrowed: borrowedPoKeySet.has(planKey),
+        supplyRole,
+      };
+    });
+
+    const planUnlinkedDiff = Math.max(0, (skuInfo.purchase_plan || 0) - planOpenMatched);
+    const planUnattributedQty = planUnattributedOpenQty + planUnlinkedDiff;
+    if (planUnlinkedDiff > 0 && includeUnattributedPo) {
+      const idx = Math.min(ownPoArrivalByDay.length - 1, factoryLeadDays);
+      ownPoArrivalByDay[idx] += planUnlinkedDiff;
+    }
+
+    const poCompanyTotal = poOpenMatched + poUnlinkedDiff;
+    const planCompanyTotal = planOpenMatched + planUnlinkedDiff;
+    const poIncludedUnattributed = includeUnattributedPo ? poUnattributedQty : 0;
+    const planIncludedUnattributed = includeUnattributedPo ? planUnattributedQty : 0;
+
+    const poEffectiveInTransit = poOwnQty + poIncludedUnattributed + poBorrowedFromPos;
+    const poEffectivePlan = planOwnQty + planIncludedUnattributed + planBorrowedQty;
+    const poBorrowedQty = poBorrowedFromPos + planBorrowedQty;
+    const poExcludedOtherQty = poExcludedOtherFromPos + planExcludedOtherQty;
+    const totalOwnPoPipeline = poOwnQty + poIncludedUnattributed + planOwnQty + planIncludedUnattributed;
+    const totalBorrowedPoPipeline = poBorrowedQty;
+    const totalPoPipeline = totalOwnPoPipeline + totalBorrowedPoPipeline;
+    const otherOwnersBreakdown = Object.values(otherOwnersMap).sort((a, b) => b.totalQty - a.totalQty);
 
     // Annotate each planned shipment with exact FIFO supply-source allocation:
-    // Priority 1: 本地仓现货 -> Priority 2: 海外仓/AWD(若勾选) -> Priority 3: 当前在制PO(含待审批计划) -> Priority 4: 需新下采购计划
+    // Priority 1: 本地仓现货 -> Priority 2: 海外仓/AWD -> Priority 3: 本人/公共在制PO -> Priority 4: 借用他人在制PO -> Priority 5: 需新下采购计划
     let remLocal = localReady;
     let remOversea = overseaReady + awdReady;
-    let remPoArrived = 0;
-    let remPoTotal = totalPoPipeline;
+    let remOwnPoArrived = 0;
+    let remOwnPoTotal = totalOwnPoPipeline;
+    let remBorrowedPoArrived = 0;
+    let remBorrowedPoTotal = totalBorrowedPoPipeline;
     let lastPoDayApplied = -1;
     let runningSupply = totalReadyPool;
     let firstShortageDay = null;
@@ -987,12 +1281,17 @@ export function runInventoryEngine(snapshot, config) {
     const poHorizonEndDay = factoryLeadDays + purchaseCoverDays;
 
     for (const sh of linkedShipments) {
-      // Add PO deliveries expected to arrive on or before sh.shipDay
-      for (let d = lastPoDayApplied + 1; d <= Math.min(sh.shipDay, poArrivalByDay.length - 1); d++) {
-        const arr = poArrivalByDay[d];
-        if (arr > 0) {
-          runningSupply += arr;
-          remPoArrived += arr;
+      // Add effective PO deliveries expected to arrive on or before sh.shipDay
+      for (let d = lastPoDayApplied + 1; d <= Math.min(sh.shipDay, ownPoArrivalByDay.length - 1); d++) {
+        const ownArr = ownPoArrivalByDay[d];
+        const borArr = borrowedPoArrivalByDay[d];
+        if (ownArr > 0) {
+          runningSupply += ownArr;
+          remOwnPoArrived += ownArr;
+        }
+        if (borArr > 0) {
+          runningSupply += borArr;
+          remBorrowedPoArrived += borArr;
         }
       }
       lastPoDayApplied = Math.max(lastPoDayApplied, sh.shipDay);
@@ -1019,28 +1318,50 @@ export function runInventoryEngine(snapshot, config) {
       remOversea -= fromOversea;
       need -= fromOversea;
 
-      // Consume existing in-production POs (tracking how much has arrived by shipDay vs still in-transit)
-      const fromPoArrived = Math.min(need, Math.max(0, remPoArrived));
-      remPoArrived -= fromPoArrived;
-      remPoTotal = Math.max(0, remPoTotal - fromPoArrived);
-      need -= fromPoArrived;
+      // Consume own (+ included unattributed) in-production POs first
+      const fromOwnPoArrived = Math.min(need, Math.max(0, remOwnPoArrived));
+      remOwnPoArrived -= fromOwnPoArrived;
+      remOwnPoTotal = Math.max(0, remOwnPoTotal - fromOwnPoArrived);
+      need -= fromOwnPoArrived;
 
-      const fromPoNotYetArrived = Math.min(need, Math.max(0, remPoTotal));
-      remPoTotal -= fromPoNotYetArrived;
-      need -= fromPoNotYetArrived;
+      const fromOwnPoNotYetArrived = Math.min(need, Math.max(0, remOwnPoTotal));
+      remOwnPoTotal -= fromOwnPoNotYetArrived;
+      need -= fromOwnPoNotYetArrived;
 
-      const fromPo = fromPoArrived + fromPoNotYetArrived;
+      const fromOwnPo = fromOwnPoArrived + fromOwnPoNotYetArrived;
+
+      // Consume borrowed other-operator POs if enabled/checked
+      const fromBorrowedPoArrived = Math.min(need, Math.max(0, remBorrowedPoArrived));
+      remBorrowedPoArrived -= fromBorrowedPoArrived;
+      remBorrowedPoTotal = Math.max(0, remBorrowedPoTotal - fromBorrowedPoArrived);
+      need -= fromBorrowedPoArrived;
+
+      const fromBorrowedPoNotYetArrived = Math.min(need, Math.max(0, remBorrowedPoTotal));
+      remBorrowedPoTotal -= fromBorrowedPoNotYetArrived;
+      need -= fromBorrowedPoNotYetArrived;
+
+      const fromBorrowedPo = fromBorrowedPoArrived + fromBorrowedPoNotYetArrived;
+
+      const fromPoArrived = fromOwnPoArrived + fromBorrowedPoArrived;
+      const fromPoNotYetArrived = fromOwnPoNotYetArrived + fromBorrowedPoNotYetArrived;
+      const fromPo = fromOwnPo + fromBorrowedPo;
       const fromNewOrder = Math.max(0, need);
 
       // Attach coverage & FIFO source split directly to shipment record
       sh.localReadyNow = localReady;
       sh.overseaAndAwdNow = overseaReady + awdReady;
       sh.poPipeline = totalPoPipeline;
+      sh.poOwnPipeline = totalOwnPoPipeline;
+      sh.poOtherTotal = poOtherQty + planOtherQty;
+      sh.poBorrowedPipeline = totalBorrowedPoPipeline;
+      sh.poCompanyPipeline = poCompanyTotal + planCompanyTotal;
       sh.supplyBeforeShip = Math.round(stockBeforeShip);
       sh.sourceSplit = {
         fromLocal,
         fromOversea,
         fromPo,
+        fromOwnPo,
+        fromBorrowedPo,
         fromPoArrived,
         fromPoNotYetArrived,
         fromNewOrder,
@@ -1048,16 +1369,20 @@ export function runInventoryEngine(snapshot, config) {
       sh.supplyStatus = canCover
         ? stockBeforeShip >= localReady && localReady >= sh.qty
           ? '国内现货充足'
-          : '含在途PO/海外仓可满足'
+          : fromBorrowedPo > 0
+          ? `含借用他人在制(${fromBorrowedPo}件)可满足`
+          : '含本人在途PO/海外仓可满足'
+        : poExcludedOtherQty > 0
+        ? `缺口 ${shortageQty} 件（另有他人在制 ${poExcludedOtherQty} 件可协商借用）`
         : `缺口 ${shortageQty} 件（需先采购/调拨）`;
       sh.supplyShortage = shortageQty;
       allShipments.push(sh);
     }
 
-    // Compute total supply available within `poHorizonEndDay`
+    // Compute total effective supply available within `poHorizonEndDay`
     let poSupplyInHorizon = 0;
-    for (let d = 0; d <= Math.min(poHorizonEndDay, poArrivalByDay.length - 1); d++) {
-      poSupplyInHorizon += poArrivalByDay[d];
+    for (let d = 0; d <= Math.min(poHorizonEndDay, ownPoArrivalByDay.length - 1); d++) {
+      poSupplyInHorizon += ownPoArrivalByDay[d] + borrowedPoArrivalByDay[d];
     }
     const availableInPoHorizon = totalReadyPool + poSupplyInHorizon;
     const rawPoShortfall = Math.max(0, totalShipDemandInPoHorizon - availableInPoHorizon);
@@ -1098,7 +1423,14 @@ export function runInventoryEngine(snapshot, config) {
     const estAmountCny = Math.round(finalPoQty * unitCostCny);
     const estAmountUsd = Math.round((estAmountCny / (g.usdCnyRate || 7.25)) * 100) / 100;
 
-    skuPlans.push({
+    // Cross-site peers from other cached snapshots sharing this local_sku
+    const rawPeers = crossSitePeerMap?.[sku] || [];
+    const otherPeers = rawPeers.filter(
+      (peer) => !(peer.principalUid === principalUid && peer.site === marketplaceCode)
+    );
+    const otherPeersDemandInHorizon = otherPeers.reduce((s, peer) => s + (peer.demandInPoHorizon || 0), 0);
+
+    const planRecord = {
       localSku: sku,
       productName: skuInfo.product_name,
       spu: skuInfo.spu,
@@ -1125,9 +1457,30 @@ export function runInventoryEngine(snapshot, config) {
       localReady,
       overseaValid: skuInfo.oversea_valid || 0,
       awdValid: skuInfo.awd_valid || 0,
-      poInTransit: poOpenMatched + extraPoQty,
-      poPlan: planQty,
-      openPurchaseOrders: skuInfo.open_purchase_orders || [],
+      // Effective PO quantities counted in this plan (respects poOwnershipMode + borrowedPoKeys)
+      poInTransit: poEffectiveInTransit,
+      poPlan: poEffectivePlan,
+      // Full ownership split (Own vs Other vs Unattributed vs Company Total)
+      effectivePoMode,
+      skuPoScope,
+      poOwnQty,
+      poOtherQty,
+      poUnattributedQty,
+      poUnlinkedDiff,
+      poCompanyTotal,
+      planOwnQty,
+      planOtherQty,
+      planUnattributedQty,
+      planUnlinkedDiff,
+      planCompanyTotal,
+      poBorrowedQty,
+      poExcludedOtherQty,
+      otherOwnersBreakdown,
+      hasCrossOwnerPo: poOtherQty > 0 || planOtherQty > 0 || otherPeers.length > 0,
+      otherPeers,
+      otherPeersDemandInHorizon,
+      openPurchaseOrders: annotatedOpenPos,
+      openPurchasePlans: annotatedOpenPlans,
       warehouses: skuInfo.warehouses || [],
       demandInPoHorizon: totalShipDemandInPoHorizon,
       availableInPoHorizon,
@@ -1144,7 +1497,31 @@ export function runInventoryEngine(snapshot, config) {
       isOverdueOrder,
       poUrgency,
       expectedReadyDate: addDays(baseDate, factoryLeadDays),
-    });
+    };
+
+    skuPlans.push(planRecord);
+    skuPlanMap[sku] = planRecord;
+
+    // Attach PO ownership summary onto each linked MSKU result so all tabs stay consistent
+    for (const r of linkedResults) {
+      r.poBreakdown = {
+        effectivePoMode,
+        poOwnQty,
+        poOtherQty,
+        poUnattributedQty,
+        poCompanyTotal,
+        poEffectiveInTransit,
+        planOwnQty,
+        planOtherQty,
+        planCompanyTotal,
+        poEffectivePlan,
+        poBorrowedQty,
+        poExcludedOtherQty,
+        otherOwnersBreakdown,
+        otherPeers,
+        otherPeersDemandInHorizon,
+      };
+    }
   }
 
   // Sort shipment plans by urgency / shipDay / qty desc
@@ -1179,14 +1556,27 @@ export function runInventoryEngine(snapshot, config) {
   const totalInboundUnits = mskuResults.reduce((s, r) => s + r.raw.inventory.fba_inbound_total, 0);
   const totalLocalUnits = skuPlans.reduce((s, p) => s + p.localReady, 0);
   const totalPoInTransitUnits = skuPlans.reduce((s, p) => s + p.poInTransit, 0);
+  const totalPoOwnUnits = skuPlans.reduce((s, p) => s + p.poOwnQty, 0);
+  const totalPoOtherUnits = skuPlans.reduce((s, p) => s + p.poOtherQty, 0);
+  const totalPoUnattributedUnits = skuPlans.reduce((s, p) => s + p.poUnattributedQty, 0);
+  const totalPoCompanyUnits = skuPlans.reduce((s, p) => s + p.poCompanyTotal, 0);
+  const totalPoBorrowedUnits = skuPlans.reduce((s, p) => s + p.poBorrowedQty, 0);
+  const crossOwnerSkuCount = skuPlans.filter((p) => p.hasCrossOwnerPo).length;
   const totalDailyForecast = Math.round(mskuResults.reduce((s, r) => s + r.next30Avg, 0) * 10) / 10;
 
   return {
     baseDate,
+    principalName,
+    principalUid,
+    marketplaceCode,
+    marketplaceName,
+    globalPoMode,
+    includeUnattributedPo,
     mskuResults,
     mskuResultMap,
     allShipments,
     skuPlans,
+    skuPlanMap,
     summary: {
       totalMskus: mskuResults.length,
       sellingMskus: sellingMskus.length,
@@ -1206,7 +1596,582 @@ export function runInventoryEngine(snapshot, config) {
       totalInboundUnits,
       totalLocalUnits,
       totalPoInTransitUnits,
+      totalPoOwnUnits,
+      totalPoOtherUnits,
+      totalPoUnattributedUnits,
+      totalPoCompanyUnits,
+      totalPoBorrowedUnits,
+      crossOwnerSkuCount,
       totalDailyForecast,
+    },
+  };
+}
+
+/**
+ * Cross-Site & Cross-Operator Company-Wide Portfolio Engine (方案1 联合汇总模式).
+ * Aggregates ALL cached principal × marketplace snapshots by Local SKU:
+ * - Merges demand across all operators & sites sharing the same Local SKU
+ * - Deduplicates company-wide domestic stock & in-production POs / pending plans
+ * - Clearly splits Own (current operator) vs Other operators' POs & per-operator surplus/gap
+ */
+export function runCrossSiteCompanyEngine(
+  allSnapshots = [],
+  config,
+  activePrincipalUid = 0,
+  activePrincipalName = '',
+  activeSite = 'US'
+) {
+  if (!config || !Array.isArray(allSnapshots) || allSnapshots.length === 0) {
+    return {
+      baseDate: '',
+      snapshotsMeta: [],
+      companySkuPlans: [],
+      peerMapBySku: {},
+      summary: {
+        snapshotCount: 0,
+        totalSkus: 0,
+        sharedSkuCount: 0,
+        needPoCount: 0,
+        transferOpportunityCount: 0,
+        totalCompanyPoUnits: 0,
+        totalOwnPoUnits: 0,
+        totalOtherPoUnits: 0,
+        totalCompanySuggestedQty: 0,
+        totalCompanyBudgetCny: 0,
+      },
+    };
+  }
+
+  const g = config.global;
+  const activeSiteUpper = String(activeSite || 'US').toUpperCase();
+  const activeSiteName = resolveSiteName(activeSiteUpper);
+  const purchaseCoverDays = Number(g.purchaseCoverDays || 45);
+  const horizon = Math.min(240, Math.max(90, Number(g.simulationHorizonDays) || 180));
+
+  // Determine unified reference baseDate (latest snapshot_date across cached snapshots)
+  const validSnaps = allSnapshots.filter((s) => s && s.meta && Array.isArray(s.mskus) && s.mskus.length > 0);
+  if (validSnaps.length === 0) {
+    return {
+      baseDate: '',
+      snapshotsMeta: [],
+      companySkuPlans: [],
+      peerMapBySku: {},
+      summary: {
+        snapshotCount: 0,
+        totalSkus: 0,
+        sharedSkuCount: 0,
+        needPoCount: 0,
+        transferOpportunityCount: 0,
+        totalCompanyPoUnits: 0,
+        totalOwnPoUnits: 0,
+        totalOtherPoUnits: 0,
+        totalCompanySuggestedQty: 0,
+        totalCompanyBudgetCny: 0,
+      },
+    };
+  }
+
+  const baseDate = validSnaps
+    .map((s) => s.meta.snapshot_date || '2026-11-30')
+    .sort()
+    .slice(-1)[0];
+
+  const snapshotsMeta = validSnaps.map((s) => {
+    const code = String(s.meta.marketplace || 'US').toUpperCase();
+    return {
+      key: `${s.meta.principal_uid}_${code}`,
+      principalUid: Number(s.meta.principal_uid || 0),
+      principalName: String(s.meta.principal_name || ''),
+      site: code,
+      siteName: resolveSiteName(s.meta.marketplace_name || code),
+      snapshotDate: s.meta.snapshot_date || '',
+      syncedAt: s.meta.synced_at || '',
+      mskuCount: s.mskus.length,
+      localSkuCount: (s.local_skus || []).length,
+    };
+  });
+
+  // Step 1: Simulate each snapshot's MSKUs & collect per-SKU operator slices + deduplicated supply pool
+  const skuBuckets = new Map();
+  const peerMapBySku = {};
+
+  for (const snap of validSnaps) {
+    const snapDate = snap.meta.snapshot_date || baseDate;
+    const pUid = Number(snap.meta.principal_uid || 0);
+    const pName = String(snap.meta.principal_name || '').trim();
+    const siteCode = String(snap.meta.marketplace || 'US').toUpperCase();
+    const siteName = resolveSiteName(snap.meta.marketplace_name || siteCode);
+    const deals = buildSyncedDealEvents(snap, config);
+
+    const mResMap = {};
+    for (const m of snap.mskus || []) {
+      mResMap[m.msku] = simulateMsku(m, config, snapDate, deals);
+    }
+
+    for (const skuInfo of snap.local_skus || []) {
+      const sku = skuInfo.local_sku;
+      if (!sku) continue;
+      const sOverride = config.skuOverrides?.[sku] || {};
+      const factoryLeadDays = Number(sOverride.factoryLeadDays || g.defaultFactoryLeadDays || 30);
+      const poHorizonEndDay = factoryLeadDays + purchaseCoverDays;
+
+      const linkedResults = (skuInfo.mskus || []).map((mk) => mResMap[mk]).filter(Boolean);
+      const linkedShipments = linkedResults
+        .flatMap((r) => r.plannedShipments)
+        .map((sh) => ({
+          ...sh,
+          principalUid: pUid,
+          principalName: pName,
+          site: siteCode,
+          siteName,
+          alignedShipDay: Math.max(0, diffDays(sh.shipDate, baseDate)),
+        }));
+
+      const opDemandInHorizon = linkedShipments
+        .filter((sh) => sh.alignedShipDay <= poHorizonEndDay)
+        .reduce((s, sh) => s + sh.qty, 0);
+      const opDaily = Math.round(linkedResults.reduce((s, r) => s + r.next30Avg, 0) * 100) / 100;
+      const opOnShelf = linkedResults.reduce((s, r) => s + r.raw.inventory.on_shelf, 0);
+      const opInbound = linkedResults.reduce((s, r) => s + r.raw.inventory.fba_inbound_total, 0);
+
+      const operatorEntry = {
+        key: `${pUid}_${siteCode}`,
+        principalUid: pUid,
+        principalName: pName,
+        site: siteCode,
+        siteName,
+        snapshotDate: snapDate,
+        isCurrentOperator: pUid === Number(activePrincipalUid) && siteCode === activeSiteUpper,
+        mskuCount: linkedResults.length,
+        totalNext30Daily: opDaily,
+        totalFbaOnShelf: opOnShelf,
+        totalFbaInbound: opInbound,
+        demandInPoHorizon: opDemandInHorizon,
+        linkedMskus: linkedResults.map((r) => ({
+          msku: r.msku,
+          storeName: r.raw.store_name,
+          next30Avg: r.next30Avg,
+          currentDos: r.currentDos,
+          onShelf: r.raw.inventory.on_shelf,
+          fbaInbound: r.raw.inventory.fba_inbound_total,
+          health: r.health,
+        })),
+      };
+
+      if (!peerMapBySku[sku]) peerMapBySku[sku] = [];
+      peerMapBySku[sku].push(operatorEntry);
+
+      if (!skuBuckets.has(sku)) {
+        skuBuckets.set(sku, {
+          localSku: sku,
+          productName: skuInfo.product_name || '',
+          spu: skuInfo.spu || '',
+          brand: skuInfo.brand || '',
+          supplier: skuInfo.supplier || '',
+          buyer: skuInfo.buyer || '',
+          unitCostCny: skuInfo.unit_cost_cny || 0,
+          defaultBoxPcs: skuInfo.default_box_pcs || 12,
+          imageUrl: skuInfo.image_url || '',
+          latestSnapDate: snapDate,
+          localValid: (skuInfo.local_valid || 0) + (skuInfo.local_qc || 0),
+          overseaValid: skuInfo.oversea_valid || 0,
+          awdValid: skuInfo.awd_valid || 0,
+          maxScmPoInTransit: skuInfo.purchase_in_transit || 0,
+          maxScmPoPlan: skuInfo.purchase_plan || 0,
+          whMap: new Map(),
+          poMap: new Map(),
+          planMap: new Map(),
+          operators: [],
+          allShipments: [],
+        });
+      }
+
+      const b = skuBuckets.get(sku);
+      if (!b.productName && skuInfo.product_name) b.productName = skuInfo.product_name;
+      if (!b.supplier && skuInfo.supplier) b.supplier = skuInfo.supplier;
+      if (!b.imageUrl && skuInfo.image_url) b.imageUrl = skuInfo.image_url;
+      if (b.unitCostCny <= 0 && skuInfo.unit_cost_cny > 0) b.unitCostCny = skuInfo.unit_cost_cny;
+
+      // Prefer fresher snapshot values when deduplicating shared warehouse & PO stock
+      const isFresher = snapDate >= b.latestSnapDate;
+      if (isFresher) {
+        b.latestSnapDate = snapDate;
+        b.localValid = Math.max(b.localValid, (skuInfo.local_valid || 0) + (skuInfo.local_qc || 0));
+      } else {
+        b.localValid = Math.max(b.localValid, (skuInfo.local_valid || 0) + (skuInfo.local_qc || 0));
+      }
+      b.overseaValid = Math.max(b.overseaValid, skuInfo.oversea_valid || 0);
+      b.awdValid = Math.max(b.awdValid, skuInfo.awd_valid || 0);
+      b.maxScmPoInTransit = Math.max(b.maxScmPoInTransit, skuInfo.purchase_in_transit || 0);
+      b.maxScmPoPlan = Math.max(b.maxScmPoPlan, skuInfo.purchase_plan || 0);
+
+      for (const w of skuInfo.warehouses || []) {
+        const wk = `${w.wh_id || w.wh_name}`;
+        if (!b.whMap.has(wk) || isFresher) {
+          b.whMap.set(wk, w);
+        }
+      }
+
+      const poList = (skuInfo.open_purchase_orders || []).filter((po) => (po.qty_remaining || 0) > 0);
+      const pKeys = ensureUniqueKeys(poList, buildPoKey);
+      poList.forEach((po, idx) => {
+        const pk = pKeys[idx];
+        const prev = b.poMap.get(pk);
+        const richer = !prev || isFresher || (!prev.country_name && po.country_name);
+        if (richer) {
+          b.poMap.set(pk, { ...po, poKey: pk });
+        }
+      });
+
+      const planList = (skuInfo.open_purchase_plans || []).filter((pl) => (pl.qty || 0) > 0);
+      const plKeys = ensureUniqueKeys(planList, buildPlanKey);
+      planList.forEach((pl, idx) => {
+        const plk = plKeys[idx];
+        const prev = b.planMap.get(plk);
+        if (!prev || isFresher) {
+          b.planMap.set(plk, { ...pl, planKey: plk });
+        }
+      });
+
+      b.operators.push(operatorEntry);
+      b.allShipments.push(...linkedShipments);
+    }
+  }
+
+  // Step 2: Evaluate merged company-wide timeline + per-operator attribution & surplus/gap
+  const companySkuPlans = [];
+  const activeOwnCtx = {
+    principalName: activePrincipalName,
+    marketplaceName: activeSiteName,
+    marketplaceCode: activeSiteUpper,
+    storeSet: new Set(),
+    mskuSet: new Set(),
+  };
+
+  for (const b of skuBuckets.values()) {
+    const sku = b.localSku;
+    const sOverride = config.skuOverrides?.[sku] || {};
+    const factoryLeadDays = Number(sOverride.factoryLeadDays || g.defaultFactoryLeadDays || 30);
+    const moq = Number(sOverride.moq || g.defaultMoq || 300);
+    const boxPcs = Number(sOverride.boxPcs || b.defaultBoxPcs || 12);
+    const unitCostCny = Number(sOverride.unitCostCny || b.unitCostCny || 65);
+    const poHorizonEndDay = factoryLeadDays + purchaseCoverDays;
+
+    const dedupWhs = Array.from(b.whMap.values());
+    const localReady = b.localValid;
+    const overseaReady = g.includeOverseaInShippable ? b.overseaValid : 0;
+    const awdReady = g.includeAwdInShippable ? b.awdValid : 0;
+    const companyReadyPool = localReady + overseaReady + awdReady;
+
+    const poArrivalByDay = new Array(horizon + 10).fill(0);
+    const dedupPos = Array.from(b.poMap.values());
+    const dedupPlans = Array.from(b.planMap.values());
+
+    let poOpenMatched = 0;
+    let poOwnQty = 0;
+    let poOtherQty = 0;
+    let poUnattributedOpenQty = 0;
+    const ownerPoolMap = {};
+
+    const addOwnerPool = (ownerName, siteLabel, qty, isPlan, isCurrentUser) => {
+      const k = `${ownerName}__${siteLabel || ''}`;
+      if (!ownerPoolMap[k]) {
+        ownerPoolMap[k] = {
+          name: ownerName,
+          site: siteLabel || '',
+          poQty: 0,
+          planQty: 0,
+          totalQty: 0,
+          isCurrentUser: Boolean(isCurrentUser),
+        };
+      }
+      if (isPlan) ownerPoolMap[k].planQty += qty;
+      else ownerPoolMap[k].poQty += qty;
+      ownerPoolMap[k].totalQty += qty;
+      if (isCurrentUser) ownerPoolMap[k].isCurrentUser = true;
+    };
+
+    const annotatedPos = dedupPos.map((po) => {
+      const q = po.qty_remaining || 0;
+      poOpenMatched += q;
+      const cls = classifyPoOwnership(po, activeOwnCtx);
+      let idx = po.expect_date ? diffDays(po.expect_date, baseDate) : Math.round(factoryLeadDays * 0.6);
+      if (idx < 0) idx = 3;
+      if (idx < poArrivalByDay.length) poArrivalByDay[idx] += q;
+
+      const ownerName = cls.ownerNames.length > 0 ? cls.ownerNames.join('/') : '公共/未标提报人';
+      if (cls.ownerType === 'own') {
+        poOwnQty += q;
+        addOwnerPool(ownerName, cls.siteLabel, q, false, true);
+      } else if (cls.ownerType === 'unattributed') {
+        poUnattributedOpenQty += q;
+        addOwnerPool('公共/未标提报人', cls.siteLabel, q, false, false);
+      } else {
+        poOtherQty += q;
+        addOwnerPool(ownerName, cls.siteLabel, q, false, false);
+      }
+      return {
+        ...po,
+        ownerType: cls.ownerType,
+        ownerLabel: cls.ownerLabel,
+        ownerNames: cls.ownerNames,
+        siteLabel: cls.siteLabel,
+        isSameOwnerOtherSite: cls.isSameOwnerOtherSite,
+      };
+    });
+
+    const poUnlinkedDiff = Math.max(0, b.maxScmPoInTransit - poOpenMatched);
+    const poUnattributedQty = poUnattributedOpenQty + poUnlinkedDiff;
+    if (poUnlinkedDiff > 0) {
+      const idx = Math.min(poArrivalByDay.length - 1, Math.round(factoryLeadDays * 0.7));
+      poArrivalByDay[idx] += poUnlinkedDiff;
+    }
+
+    let planOpenMatched = 0;
+    let planOwnQty = 0;
+    let planOtherQty = 0;
+    let planUnattributedOpenQty = 0;
+
+    const annotatedPlans = dedupPlans.map((pl) => {
+      const q = pl.qty || 0;
+      planOpenMatched += q;
+      const cls = classifyPoOwnership(pl, activeOwnCtx);
+      let idx = pl.expect_date ? diffDays(pl.expect_date, baseDate) : factoryLeadDays;
+      if (idx < 0) idx = Math.min(factoryLeadDays, 14);
+      if (idx < poArrivalByDay.length) poArrivalByDay[idx] += q;
+
+      const ownerName = cls.ownerNames.length > 0 ? cls.ownerNames.join('/') : '公共/未标提报人';
+      if (cls.ownerType === 'own') {
+        planOwnQty += q;
+        addOwnerPool(ownerName, cls.siteLabel, q, true, true);
+      } else if (cls.ownerType === 'unattributed') {
+        planUnattributedOpenQty += q;
+        addOwnerPool('公共/未标提报人', cls.siteLabel, q, true, false);
+      } else {
+        planOtherQty += q;
+        addOwnerPool(ownerName, cls.siteLabel, q, true, false);
+      }
+      return {
+        ...pl,
+        ownerType: cls.ownerType,
+        ownerLabel: cls.ownerLabel,
+        ownerNames: cls.ownerNames,
+        siteLabel: cls.siteLabel,
+        isSameOwnerOtherSite: cls.isSameOwnerOtherSite,
+      };
+    });
+
+    const planUnlinkedDiff = Math.max(0, b.maxScmPoPlan - planOpenMatched);
+    const planUnattributedQty = planUnattributedOpenQty + planUnlinkedDiff;
+    if (planUnlinkedDiff > 0) {
+      const idx = Math.min(poArrivalByDay.length - 1, factoryLeadDays);
+      poArrivalByDay[idx] += planUnlinkedDiff;
+    }
+
+    const poCompanyTotal = poOpenMatched + poUnlinkedDiff;
+    const planCompanyTotal = planOpenMatched + planUnlinkedDiff;
+
+    // Enrich each operator slice with that operator's own PO + Plan qty and own gap/surplus
+    const operatorsEnriched = b.operators.map((op) => {
+      const opCtx = {
+        principalName: op.principalName,
+        marketplaceName: op.siteName,
+        marketplaceCode: op.site,
+        storeSet: new Set(op.linkedMskus.map((m) => m.storeName).filter(Boolean)),
+        mskuSet: new Set(op.linkedMskus.map((m) => m.msku).filter(Boolean)),
+      };
+      let opOwnPo = 0;
+      let opOwnPlan = 0;
+      for (const po of dedupPos) {
+        if (classifyPoOwnership(po, opCtx).ownerType === 'own') {
+          opOwnPo += po.qty_remaining || 0;
+        }
+      }
+      for (const pl of dedupPlans) {
+        if (classifyPoOwnership(pl, opCtx).ownerType === 'own') {
+          opOwnPlan += pl.qty || 0;
+        }
+      }
+      const opOwnPipeline = opOwnPo + opOwnPlan;
+      const opOwnGap = Math.max(0, op.demandInPoHorizon - opOwnPipeline);
+      const opOwnSurplus = Math.max(0, opOwnPipeline - op.demandInPoHorizon);
+      return {
+        ...op,
+        ownPoQty: opOwnPo,
+        ownPlanQty: opOwnPlan,
+        ownPipeline: opOwnPipeline,
+        ownGap: opOwnGap,
+        ownSurplus: opOwnSurplus,
+      };
+    });
+
+    // Also detect external PO owners who are NOT yet in cached operators (e.g. CA operator not synced yet!)
+    const cachedPrincipalNames = new Set(operatorsEnriched.map((o) => o.principalName));
+    const cachedSiteNames = new Set(operatorsEnriched.map((o) => o.siteName).filter(Boolean));
+    const externalPoOwners = Object.values(ownerPoolMap).filter(
+      (x) => x.name !== '公共/未标提报人' && !cachedPrincipalNames.has(x.name)
+    );
+    const hasCrossSitePoTag = Object.values(ownerPoolMap).some(
+      (x) => x.site && cachedSiteNames.size > 0 && !cachedSiteNames.has(x.site)
+    );
+    const distinctNamedCreators = Array.from(
+      new Set(
+        Object.values(ownerPoolMap)
+          .map((x) => x.name)
+          .filter((n) => n && n !== '公共/未标提报人')
+      )
+    );
+
+    const isSharedSku =
+      operatorsEnriched.length > 1 ||
+      distinctNamedCreators.length > 1 ||
+      externalPoOwners.length > 0 ||
+      hasCrossSitePoTag;
+
+    // Merged company-wide timeline simulation
+    const mergedShipments = b.allShipments.slice().sort((a, bSh) => a.alignedShipDay - bSh.alignedShipDay);
+    let lastDay = -1;
+    let runningSupply = companyReadyPool;
+    let firstShortageDay = null;
+    let companyDemandInPoHorizon = 0;
+
+    for (const sh of mergedShipments) {
+      const sDay = sh.alignedShipDay;
+      for (let d = lastDay + 1; d <= Math.min(sDay, poArrivalByDay.length - 1); d++) {
+        runningSupply += poArrivalByDay[d];
+      }
+      lastDay = Math.max(lastDay, sDay);
+      runningSupply -= sh.qty;
+      if (firstShortageDay === null && runningSupply < 0) {
+        firstShortageDay = sDay;
+      }
+      if (sDay <= poHorizonEndDay) {
+        companyDemandInPoHorizon += sh.qty;
+      }
+    }
+
+    let companyPoInHorizon = 0;
+    for (let d = 0; d <= Math.min(poHorizonEndDay, poArrivalByDay.length - 1); d++) {
+      companyPoInHorizon += poArrivalByDay[d];
+    }
+    const companyAvailableInPoHorizon = companyReadyPool + companyPoInHorizon;
+    const companyRawShortfall = Math.max(0, companyDemandInPoHorizon - companyAvailableInPoHorizon);
+    const companySuggestedPoQty =
+      companyRawShortfall > 0 ? roundUpToBox(Math.max(companyRawShortfall, moq), boxPcs) : 0;
+
+    const latestOrderDay = firstShortageDay !== null ? firstShortageDay - factoryLeadDays : null;
+    const latestOrderDate = latestOrderDay !== null ? addDays(baseDate, Math.max(0, latestOrderDay)) : null;
+    const isOverdueOrder = latestOrderDay !== null && latestOrderDay < 0;
+
+    let poUrgency = '暂无需下单';
+    if (companySuggestedPoQty > 0) {
+      if (isOverdueOrder || (latestOrderDay !== null && latestOrderDay <= 7)) {
+        poUrgency = '立即下单';
+      } else if (latestOrderDay !== null && latestOrderDay <= 21) {
+        poUrgency = '近期排产';
+      } else {
+        poUrgency = '远期备货';
+      }
+    }
+
+    const totalNext30Daily =
+      Math.round(operatorsEnriched.reduce((s, op) => s + op.totalNext30Daily, 0) * 100) / 100;
+    const totalFbaOnShelf = operatorsEnriched.reduce((s, op) => s + op.totalFbaOnShelf, 0);
+    const totalFbaInbound = operatorsEnriched.reduce((s, op) => s + op.totalFbaInbound, 0);
+    const estAmountCny = Math.round(companySuggestedPoQty * unitCostCny);
+    const estAmountUsd = Math.round((estAmountCny / (g.usdCnyRate || 7.25)) * 100) / 100;
+
+    // Can internal transfer / borrowing help?
+    const hasSurplusOp = operatorsEnriched.some((op) => op.ownSurplus > 0) || externalPoOwners.length > 0;
+    const hasGapOp = operatorsEnriched.some((op) => op.ownGap > 0);
+    const canInternalTransfer = isSharedSku && hasSurplusOp && hasGapOp;
+
+    const ownersPool = Object.values(ownerPoolMap).sort(
+      (a, b2) => Number(b2.isCurrentUser) - Number(a.isCurrentUser) || b2.totalQty - a.totalQty
+    );
+
+    const involvesCurrentOperator =
+      operatorsEnriched.some((o) => o.principalName === activePrincipalName) ||
+      poOwnQty > 0 ||
+      planOwnQty > 0;
+
+    companySkuPlans.push({
+      localSku: sku,
+      productName: b.productName,
+      spu: b.spu,
+      brand: b.brand,
+      supplier: b.supplier || '未维护供应商',
+      buyer: b.buyer || '-',
+      imageUrl: b.imageUrl,
+      factoryLeadDays,
+      moq,
+      boxPcs,
+      unitCostCny,
+      isSharedSku,
+      involvesCurrentOperator,
+      canInternalTransfer,
+      operators: operatorsEnriched,
+      externalPoOwners,
+      ownersPool,
+      totalNext30Daily,
+      totalFbaOnShelf,
+      totalFbaInbound,
+      localReady,
+      overseaValid: b.overseaValid,
+      awdValid: b.awdValid,
+      poOwnQty,
+      poOtherQty,
+      poUnattributedQty,
+      poUnlinkedDiff,
+      poCompanyTotal,
+      planOwnQty,
+      planOtherQty,
+      planUnattributedQty,
+      planCompanyTotal,
+      openPurchaseOrders: annotatedPos,
+      openPurchasePlans: annotatedPlans,
+      warehouses: dedupWhs,
+      demandInPoHorizon: companyDemandInPoHorizon,
+      availableInPoHorizon: companyAvailableInPoHorizon,
+      rawPoShortfall: companyRawShortfall,
+      suggestedPoQty: companySuggestedPoQty,
+      suggestedBoxes: Math.ceil(companySuggestedPoQty / boxPcs),
+      estAmountCny,
+      estAmountUsd,
+      firstShortageDate: firstShortageDay !== null ? addDays(baseDate, firstShortageDay) : null,
+      latestOrderDate,
+      latestOrderDay,
+      isOverdueOrder,
+      poUrgency,
+      expectedReadyDate: addDays(baseDate, factoryLeadDays),
+    });
+  }
+
+  const poRank = { '立即下单': 0, '近期排产': 1, '远期备货': 2, '暂无需下单': 3 };
+  companySkuPlans.sort(
+    (a, b) =>
+      Number(b.isSharedSku) - Number(a.isSharedSku) ||
+      (poRank[a.poUrgency] ?? 9) - (poRank[b.poUrgency] ?? 9) ||
+      (a.latestOrderDay ?? 999) - (b.latestOrderDay ?? 999) ||
+      b.estAmountCny - a.estAmountCny
+  );
+
+  return {
+    baseDate,
+    snapshotsMeta,
+    companySkuPlans,
+    peerMapBySku,
+    summary: {
+      snapshotCount: snapshotsMeta.length,
+      totalSkus: companySkuPlans.length,
+      sharedSkuCount: companySkuPlans.filter((p) => p.isSharedSku).length,
+      needPoCount: companySkuPlans.filter((p) => p.suggestedPoQty > 0).length,
+      transferOpportunityCount: companySkuPlans.filter((p) => p.canInternalTransfer).length,
+      totalCompanyPoUnits: companySkuPlans.reduce((s, p) => s + p.poCompanyTotal, 0),
+      totalOwnPoUnits: companySkuPlans.reduce((s, p) => s + p.poOwnQty, 0),
+      totalOtherPoUnits: companySkuPlans.reduce((s, p) => s + p.poOtherQty, 0),
+      totalCompanySuggestedQty: companySkuPlans.reduce((s, p) => s + p.suggestedPoQty, 0),
+      totalCompanyBudgetCny: companySkuPlans.reduce((s, p) => s + p.estAmountCny, 0),
     },
   };
 }
@@ -1509,13 +2474,19 @@ export function simulateListingReplacement(mskuResult, config, options = {}) {
   const overseaReady =
     (g.includeOverseaInShippable ? mskuObj.inventory.oversea_valid || 0 : 0) +
     (g.includeAwdInShippable ? mskuObj.inventory.awd_valid || 0 : 0);
-  const poInTransit = mskuObj.inventory.purchase_in_transit || 0;
-  const poPlanQty = mskuObj.inventory.purchase_plan || 0;
-  const totalPoPool = poInTransit + poPlanQty;
+  const pb = mskuResult.poBreakdown;
+  const poInTransit = pb ? pb.poEffectiveInTransit : (mskuObj.inventory.purchase_in_transit || 0);
+  const poPlanQty = pb ? pb.poEffectivePlan : (mskuObj.inventory.purchase_plan || 0);
+  const ownPoPool = pb
+    ? Math.max(0, pb.poEffectiveInTransit + pb.poEffectivePlan - (pb.poBorrowedQty || 0))
+    : poInTransit + poPlanQty;
+  const borrowedPoPool = pb ? (pb.poBorrowedQty || 0) : 0;
+  const totalPoPool = ownPoPool + borrowedPoPool;
 
   let repRemLocal = localReady;
   let repRemOversea = overseaReady;
-  let repRemPo = totalPoPool;
+  let repRemOwnPo = ownPoPool;
+  let repRemBorrowedPo = borrowedPoPool;
   for (const nb of newBatches) {
     let need = nb.qty;
     const fromLocal = Math.min(need, Math.max(0, repRemLocal));
@@ -1524,11 +2495,15 @@ export function simulateListingReplacement(mskuResult, config, options = {}) {
     const fromOversea = Math.min(need, Math.max(0, repRemOversea));
     repRemOversea -= fromOversea;
     need -= fromOversea;
-    const fromPo = Math.min(need, Math.max(0, repRemPo));
-    repRemPo -= fromPo;
-    need -= fromPo;
+    const fromOwnPo = Math.min(need, Math.max(0, repRemOwnPo));
+    repRemOwnPo -= fromOwnPo;
+    need -= fromOwnPo;
+    const fromBorrowedPo = Math.min(need, Math.max(0, repRemBorrowedPo));
+    repRemBorrowedPo -= fromBorrowedPo;
+    need -= fromBorrowedPo;
+    const fromPo = fromOwnPo + fromBorrowedPo;
     const fromNewOrder = Math.max(0, need);
-    nb.sourceSplit = { fromLocal, fromOversea, fromPo, fromNewOrder };
+    nb.sourceSplit = { fromLocal, fromOversea, fromPo, fromOwnPo, fromBorrowedPo, fromNewOrder };
   }
 
   const canUseLocalRelabel = firstBatchQty > 0 && localReady >= firstBatchQty;

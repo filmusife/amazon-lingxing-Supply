@@ -381,6 +381,26 @@ export default function SettingsTab({
                 />
                 <span className="text-slate-700">采购扣减时计入海外仓可用库存</span>
               </label>
+              <label className="block pt-1">
+                <span className="text-slate-500">跨运营/跨站采购在制归属口径</span>
+                <select
+                  value={g.poOwnershipMode || 'own'}
+                  onChange={(e) => updateGlobal({ poOwnershipMode: e.target.value })}
+                  className="mt-1 w-full px-2 py-1.5 border border-slate-300 rounded bg-white font-medium text-slate-800"
+                >
+                  <option value="own">各自独立用自己的货（推荐：仅计本人+公共单，他人单可按需借用）</option>
+                  <option value="company">全司共享在制（统一扣减全司同一本地SKU在制单）</option>
+                </select>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={g.includeUnattributedPo !== false}
+                  onChange={(e) => updateGlobal({ includeUnattributedPo: e.target.checked })}
+                  className="rounded accent-indigo-600"
+                />
+                <span className="text-slate-700">将「未标注提报人」的公共采购单计入可用在制</span>
+              </label>
             </div>
           </div>
         </div>

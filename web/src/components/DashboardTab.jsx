@@ -143,10 +143,18 @@ export default function DashboardTab({
             </span>
             <span className="text-xs text-slate-500">FBA在库+在途</span>
           </div>
-          <div className="mt-2 text-xs text-slate-500 flex items-center gap-2">
+          <div
+            className="mt-2 text-xs text-slate-500 flex items-center gap-1.5 flex-wrap"
+            title={`全司在制总池 ${summary.totalPoCompanyUnits.toLocaleString()} 件（本人 ${summary.totalPoOwnUnits.toLocaleString()} / 他人 ${summary.totalPoOtherUnits.toLocaleString()} / 公共 ${summary.totalPoUnattributedUnits.toLocaleString()}）`}
+          >
             <span>国内仓 {summary.totalLocalUnits.toLocaleString()}</span>
             <span>·</span>
-            <span>采购在制 {summary.totalPoInTransitUnits.toLocaleString()}</span>
+            <span>可用在制 {summary.totalPoInTransitUnits.toLocaleString()}</span>
+            {summary.totalPoOtherUnits > 0 && (
+              <span className="text-[11px] text-violet-600">
+                (他制 {summary.totalPoOtherUnits.toLocaleString()})
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -338,7 +346,10 @@ export default function DashboardTab({
                       <span>·</span>
                       <span>交期 {p.factoryLeadDays}天</span>
                       <span>·</span>
-                      <span>国内现货 {p.localReady} / 在制 {p.poInTransit}</span>
+                      <span>
+                        现货 {p.localReady} / 可用制 {p.poInTransit}
+                        {p.poOtherQty > 0 ? ` (另他人制 ${p.poOtherQty})` : ''}
+                      </span>
                     </div>
                   </div>
                   <div className="text-right shrink-0">
